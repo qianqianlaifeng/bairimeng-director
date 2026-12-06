@@ -240,7 +240,7 @@ function buildSet(kind, text, opts = {}) {
     const p = {
       id: uid('p'), name: def.name || base.name || '道具', kind: base.kind || 'block',
       w, d, h, rot: ((+rot || 0) % 360 + 360) % 360, color: '', hidden: false,
-      kind, __furn: def.furn || '', __round: !!base.round,
+      __roomKind: kind, __furn: def.furn || '', __round: !!base.round,
     };
     placeProp(p, cx, cy, room);
     Object.assign(p, extra || {});
@@ -262,21 +262,28 @@ function buildSet(kind, text, opts = {}) {
     table = addProp({ furn: 'roundTable', name: '圆桌', w: R, d: R, h: 0.76 }, tableCX, tableCY, 0, { __seats: 8 });
   } else if (hasLong) {
     table = addProp({ furn: 'longTable', name: '长桌', w: 2.6, d: 1.0 }, tableCX, tableCY, 0, { __seats: 6 });
+  } else if (hasDesk) {
+    /* 以前 office/工位剧本只认了关键词、却没造桌子，table 一直是 null，
+       parseSpace 摆人的时候直接读 table.w 崩溃（「趴在柜台上」也踩同一个坑）。 */
+    table = addProp({ furn: 'desk', name: '办公桌', w: 1.6, d: 0.8, h: 0.75 }, tableCX, tableCY, 0, { __seats: 4 });
   }
-  if (hasCounter) addProp({ furn: 'counter', name: '吧台', w: 2.4, d: 0.65 }, room.x + 1.6, room.y + 0.7, 0);
+  if (hasCounter) {
+    const counter = addProp({ furn: 'counter', name: '吧台', w: 2.4, d: 0.65 }, room.x + 1.6, room.y + 0.7, 0);
+    if (!table) table = counter;
+  }
 
   /* 主位高背椅：贴「北墙」正对镜头（剧本原话：高背椅贴北墙正对镜头） */
   let heroChair = null;
   if (/高背椅|主位椅|主位|上首|太师椅|首座/.test(text)) {
-    /* ⚠ rot 决定椅背朝哪边。写 90 时白模把椅背摆在了南侧（机位这一侧），
-       正好挡在坐着的人前面 —— 实测第 9 镜（周砚初中近景）画面正中是一块椅背，
-       人只剩一个头顶露在上面。改成 270：椅背贴北墙、人在椅面前部，背后才有靠。 */
+    /* ⚠ 道具库的椅子是「局部 +z 为正面」，靠背在局部 -z。
+       房间北墙在 -y、-z，所以主位椅在北墙边要 rot=0：靠背朝北、人朝南面对圆桌。
+       之前写 270 会把靠背转到人物侧面/前面，第 9 镜正中就是一块白板挡住主体。 */
     /* 椅子往北墙再贴 0.3m、椅背压到 1.22m：
        原来椅子中心跟人只差 0.05m，1.42m 的椅背正好比坐姿头顶（约 1.44m）还高一点，
        机位正对着拍时整个椅背横在主体前面，人只剩头顶露出来。
-       贴墙 + 压低之后，椅背落在人背后，坐着的人完整可读。 */
+       贴墙 + 压低 + rot=0 之后，椅背落在人背后，坐着的人完整可读。 */
     heroChair = addProp({ furn: 'highChair', name: '主位高背椅', w: 0.66, d: 0.66, h: 1.22 },
-      tableCX, room.y + 0.55, 270, { __hero: true, __seatH: 0.48 });
+      tableCX, room.y + 0.55, 0, { __hero: true, __seatH: 0.48 });
   }
   /* 绣墩 / 椅子：围着桌子均匀摆，数量按「四周五只绣墩」读 */
   const stoolN = /绣墩|圆鼓凳|鼓凳|凳/.test(text) ? countNear(text, /(?:四周|围)[^\d一两二三四五六七八九十]{0,4}([\d一两二三四五六七八九十]+)\s*[只个把张]/, 5) : 0;
@@ -589,7 +596,8 @@ export function parseSpace(core = {}, opts = {}) {
 
   /* 兜底：一个都没解析出来，也至少把「第一个提到的人」放在桌边 */
   if (!persons.length) {
-    const c = propCenter(set.table);
+    /* 兜底里的兜底：极短文本可能一个家具都没匹配上，别让 propCenter(null) 炸掉整场 */
+    const c = propCenter(set.table || { x: room.x, y: room.y, w: room.w, d: room.d });
     const build = bodyBuildOf(text);
     persons.push({ name: '人物', pose: '站立', rot: 90, x: c.x - 1.4, y: c.y + 1.2, on: '桌沿前', build, buildName: build, face: 1, faceDir: 0 });
   }

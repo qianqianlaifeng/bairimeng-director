@@ -31,7 +31,8 @@ function actorBodyOf(name) {
   const lib = (typeof window !== 'undefined' && window.MN3D && window.MN3D.BODIES) || null;
   return (lib && lib[name]) || ACTOR_BODIES[name] || ACTOR_BODIES['标准'];
 }
-/* 角度口径与场景库一致：正 = 向前摆，负 = 向后弯；单位度，落到白模关节时取负号 */
+/* 角度口径与场景库一致：POSE_PRESETS 里是弧度，面板 joints 里是度；
+   正 = 向前摆，负 = 向后弯。落到白模关节时只取负号，不能再乘一次 DEG。 */
 const ACTOR_POSES = {
   '走路': { hipL: 0.48, hipR: -0.48, kneeL: -0.30, kneeR: -0.05, shL: -0.34, shR: 0.34, elL: -0.28, elR: -0.28, dy: -0.04 },
   '运动': { hipL: 0.85, hipR: -0.85, kneeL: -0.95, kneeR: -0.25, shL: -0.75, shR: 0.75, elL: -0.85, elR: -0.85, lean: 0.14, dy: -0.10 },
@@ -41,16 +42,16 @@ const ACTOR_POSES = {
   '站立': { shL: 0.04, shR: 0.04, elL: -0.06, elR: -0.06 },
 };
 const ACTOR_JOINT_KEYS = ['lean', 'shL', 'shR', 'elL', 'elR', 'hipL', 'hipR', 'kneeL', 'kneeR'];
-function actorPoseDeg(name, joints) {
+function actorPoseRad(name, joints) {
   const out = Object.assign({}, ACTOR_POSES[name] || ACTOR_POSES['站立']);
   const j = (joints && typeof joints === 'object') ? joints : {};
-  for (const k of ACTOR_JOINT_KEYS) if (j[k] != null && isFinite(+j[k])) out[k] = +j[k];
+  for (const k of ACTOR_JOINT_KEYS) if (j[k] != null && isFinite(+j[k])) out[k] = (+j[k]) * DEG;
   return out;
 }
 /* 场景库：坐到家具上时整体升降 = 座面高 - 0.78m；站立时用姿势自带 dy；跳跃另加 */
 const SIT_HIP_DROP = 0.78;
 function actorBodyDy(poseName, sitH, isSit, jump) {
-  const P0 = actorPoseDeg(poseName, null);
+  const P0 = actorPoseRad(poseName, null);
   const sit = isSit || !!P0.sit;
   const base = sit ? (Math.max(0, Math.min(1.6, +sitH || 0)) - SIT_HIP_DROP) : (+P0.dy || 0);
   return base + Math.max(0, Math.min(3, +jump || 0)) * 0.22;
@@ -225,7 +226,7 @@ function propPart(o) {
     pts: p.pts.map(pt => {
       let w = [pt[0] * sc, pt[1] * sc, pt[2] * sc];
       if (rot) w = rotYpt(w, [0, 0, 0], rot);
-      return [w[0] + o.x, w[1], w[2] + o.z];
+      return [w[0] + o.x, w[1] + (o.liftY || 0), w[2] + o.z];
     }),
     n: rot ? rotYpt(p.n, [0, 0, 0], rot) : p.n,
     shade: p.shade,
@@ -339,14 +340,23 @@ function buildSceneActor(pose) {
   const BPD = actorBodyOf(pose.build || pose.buildName);
   const HS = BPD.H, RW = HS * BPD.W, RD = HS * BPD.D;
   const RL = HS * BPD.L, HD = HS * BPD.HEAD;
-  const P = actorPoseDeg(pose.poseName || '站立', pose.joints);
+  const P = actorPoseRad(pose.poseName || '站立', pose.joints);
+  const sitting = !!pose.sit || !!P.sit;
+  /* 端托盘的人双臂必须落在盘沿附近；否则托盘会像悬在手边的独立物件 */
+  const holdingTray = (pose.held || []).some(h => h && h.kind === 'tray');
+  if (holdingTray) {
+    P.shL = P.shR = 0.55;
+    P.elL = P.elR = 0.75;
+  }
   const col = actorHexRgb(pose.color);
   const skin = [0.99, 0.93, 0.87].map((v, i) => v * 0.72 + col[i] * 0.28);
   const hair = col.map(v => v * 0.42), shoe = col.map(v => v * 0.7);
   const parts = [];
   const add = (polys, joints = [], yaw = 0) => parts.push({ polys, joints, yaw });
-  const degJ = v => -(isFinite(+v) ? +v : 0) * DEG;   // 场景库绕「前-上」面旋转 → 白模绕 X 轴取负
-  const leanJ = P.lean ? [{ pivot: [0, 0.84 * HS, 0], angle: degJ(P.lean) }] : [];
+  const whiteJ = v => -(isFinite(+v) ? +v : 0);        // 场景库绕「前-上」面旋转 → 白模绕 X 轴取负；P 已是弧度
+  /* 坐下时让上身微微后靠：正面镜头里「不是站着」的体态更明确 */
+  const leanRad = P.lean != null ? P.lean : (sitting ? 0.10 : 0);
+  const leanJ = leanRad ? [{ pivot: [0, 0.84 * HS, 0], angle: whiteJ(leanRad) }] : [];
   const lieJ = P.lie ? [{ pivot: [0, 0, 0], angle: Math.PI / 2 }] : [];
   const withBase = j => lieJ.concat(leanJ, j || []);
   const wk = Math.max(0, Math.min(1, +pose.walk || 0));
@@ -354,12 +364,13 @@ function buildSceneActor(pose) {
   const swingBase = (pose.poseName === '运动' ? 0.34 : 0.48) * wk;
 
   /* 腿：髋球位置 → 锥筒大腿 → 膝球位置 → 锥筒小腿 → 鞋；与 3D 的 rings 数值一致 */
+  const legSpread = sitting ? 1.55 : 1;
   for (const s of [1, -1]) {
-    const hipDeg = (s > 0 ? (P.hipL || 0) : (P.hipR || 0)) + (s > 0 ? 1 : -1) * Math.sin(ph) * swingBase;
-    const kneeDeg = (s > 0 ? (P.kneeL || 0) : (P.kneeR || 0)) - Math.max(0, (s > 0 ? 1 : -1) * Math.sin(ph - 0.8)) * 0.30 * wk;
-    const hj = { pivot: [s * 0.112 * BPD.W * HS, 0.84 * HS, 0], angle: degJ(hipDeg) };
-    const kj = { pivot: [s * 0.098 * BPD.W * HS, 0.52 * HS, 0], angle: degJ(kneeDeg) };
-    const R = (y, front, side, zf) => ({ y: y * HS, x: s * zf * BPD.W * HS, z: 0, rx: side * RL, rz: front * RL });
+    const hipRad = (s > 0 ? (P.hipL || 0) : (P.hipR || 0)) + (s > 0 ? 1 : -1) * Math.sin(ph) * swingBase;
+    const kneeRad = (s > 0 ? (P.kneeL || 0) : (P.kneeR || 0)) - Math.max(0, (s > 0 ? 1 : -1) * Math.sin(ph - 0.8)) * 0.30 * wk;
+    const hj = { pivot: [s * 0.112 * BPD.W * HS * legSpread, 0.84 * HS, 0], angle: whiteJ(hipRad) };
+    const kj = { pivot: [s * 0.098 * BPD.W * HS * legSpread, 0.52 * HS, 0], angle: whiteJ(kneeRad) };
+    const R = (y, front, side, zf) => ({ y: y * HS, x: s * zf * BPD.W * HS * legSpread, z: 0, rx: side * RL, rz: front * RL });
     const upper = [
       R(0.915, 0.088, 0.086, 0.045), R(0.870, 0.086, 0.084, 0.078),
       R(0.780, 0.078, 0.076, 0.096), R(0.640, 0.066, 0.064, 0.098),
@@ -372,7 +383,7 @@ function buildSceneActor(pose) {
     ];
     add(loftPolys(upper, 10, 0.95, col, 0.56), withBase([hj]));
     add(loftPolys(lower, 10, 0.96, col, 0.56), withBase([hj, kj]));
-    add(boxPolys(s * 0.098 * BPD.W * HS, 0.036 * HS, 0.045 * HS, 0.104 * HS, 0.072 * HS, 0.188 * HS, 0.92, shoe, 0.86), withBase([hj, kj]));
+    add(boxPolys(s * 0.098 * BPD.W * HS * legSpread, 0.036 * HS, 0.045 * HS, 0.104 * HS, 0.072 * HS, 0.188 * HS, 0.92, shoe, 0.86), withBase([hj, kj]));
   }
 
   /* 躯干：腰围按体型系数收放，比旧版一根圆管更像搭出来的真人 */
@@ -391,10 +402,10 @@ function buildSceneActor(pose) {
 
   /* 肩 / 上臂 / 肘 / 前臂 / 手：同一组 pivot，场景库里拖过的关节度直接生效 */
   for (const s of [1, -1]) {
-    const armBase = (s > 0 ? (P.shL || 0) : (P.shR || 0)) + (s > 0 ? -1 : 1) * Math.sin(ph) * swingBase * 0.7;
-    const elBase = (s > 0 ? (P.elL || 0) : (P.elR || 0));
-    const sj = { pivot: [s * 0.205 * BPD.W * HS, 1.32 * HS, 0], angle: degJ(armBase) };
-    const ej = { pivot: [s * 0.205 * BPD.W * HS, 1.10 * HS, 0], angle: degJ(elBase) };
+    const armRad = (s > 0 ? (P.shL || 0) : (P.shR || 0)) + (s > 0 ? -1 : 1) * Math.sin(ph) * swingBase * 0.7;
+    const elRad = (s > 0 ? (P.elL || 0) : (P.elR || 0));
+    const sj = { pivot: [s * 0.205 * BPD.W * HS, 1.32 * HS, 0], angle: whiteJ(armRad) };
+    const ej = { pivot: [s * 0.205 * BPD.W * HS, 1.10 * HS, 0], angle: whiteJ(elRad) };
     const zW = 0.196 * BPD.W;
     const R = (y, front, side, zf) => ({ y: y * HS, x: s * zf * HS, z: 0, rx: side * RL, rz: front * RL });
     const arm = [
@@ -431,6 +442,30 @@ function buildSceneActor(pose) {
     }
     add(ellipsoidPolys(0, 1.522 * HS, fx + 0.004 * HD, 0.011 * HD, 0.016 * HD, 0.012 * HD, 3, 8, 0.99, [0.94, 0.86, 0.80], 0.45), withBase([]), headYaw);
     add(boxPolys(0, 1.489 * HS, fx - 0.002 * HD, 0.038 * HD, 0.010 * HD, 0.010 * HD, 0.72, mouthC, 0.85), withBase([]), headYaw);
+  }
+  return parts;
+}
+
+/* 手持道具：跟着人物走，不写死在世界坐标里。
+   柳寒「双手端着酒具托盘」时，托盘 + 酒壶 + 两只酒杯必须贴在她身前的两只手上。 */
+function buildHeldPropParts(held, sit) {
+  const parts = [];
+  if (!held || !held.length) return parts;
+  const drop = sit ? -0.10 : 0;
+  for (const h of held) {
+    if (h.kind !== 'tray') continue;
+    const wood = [0.55, 0.35, 0.23], ceramic = [0.86, 0.79, 0.66], metal = [0.62, 0.64, 0.68];
+    const add = polys => parts.push({ polys, joints: [], yaw: 0 });
+    const z = 0.42, y = 1.02 + drop;
+    add(boxPolys(0, y, z, 0.46, 0.035, 0.32, 0.86, wood, 0.78));
+    add(boxPolys(0, y + 0.035, z - 0.15, 0.46, 0.05, 0.02, 0.80, wood, 0.78));
+    add(boxPolys(0, y + 0.035, z + 0.15, 0.46, 0.05, 0.02, 0.80, wood, 0.78));
+    add(boxPolys(-0.22, y + 0.035, z, 0.02, 0.05, 0.30, 0.80, wood, 0.78));
+    add(boxPolys(0.22, y + 0.035, z, 0.02, 0.05, 0.30, 0.80, wood, 0.78));
+    add(frustumPolys(0, y + 0.045, z, 0.072, 0.060, 0.18, 12, 0.95, ceramic, 0.76));
+    add(frustumPolys(0, y + 0.225, z, 0.052, 0.045, 0.025, 12, 0.98, ceramic, 0.76));
+    add(boxPolys(-0.085, y + 0.155, z, 0.08, 0.022, 0.022, 0.90, ceramic, 0.70));
+    for (const sx of [-0.13, 0.13]) add(frustumPolys(sx, y + 0.045, z, 0.025, 0.035, 0.075, 10, 0.98, metal, 0.62));
   }
   return parts;
 }
@@ -940,7 +975,7 @@ class WhiteModelRenderer {
           /* 场景库口径：坐下 = 座面高 − 0.78；站/走 = 姿势自带 dy。H 已进几何，抬升也要跟 H 走一次。 */
           const bodyDy = actorBodyDy(poseName, o.sitH, o.action === 'sit' || poseName === '坐下', o.jump);
           return {
-            x, z, yaw, scale: o.scale || 1,
+            x, z, yaw, scale: o.scale || 1, name: o.name || '',
             alpha: o.alpha == null ? 1 : Math.max(0.12, Math.min(1, +o.alpha)),
             liftY: bodyDy * bodyH,
             pose: {
@@ -948,10 +983,12 @@ class WhiteModelRenderer {
               build: o.build || o.buildName || '标准', buildName: o.buildName || o.build || '标准',
               color: o.color || '#2e7cf6', face: o.face == null ? 1 : o.face, faceDir: o.faceDir || 0,
               poseName, jump: o.jump || 0,
+              held: o.held || null,
               phase: t * Math.PI * 6 * (o.action === 'run' ? 1.7 : 1) + i * 1.7,
               walk: moving ? (o.action === 'run' ? 0.95 : 0.55) : 0,
               sit: o.action === 'sit' || poseName === '坐下', joints: o.joints || null,
             },
+            held: o.held || null,
           };
         })
       : (builtScene ? [] : [{ x: actor.x, z: actor.z, yaw: actor.yaw, scale: 1, pose: { phase: actor.phase, walk: actor.walk, sit: actor.sit } }]);
@@ -973,7 +1010,10 @@ class WhiteModelRenderer {
         ots: true,
       });
     }
-    const parts = (opts.hideActor || sim.type === 'pov') ? [] : actorDefs.map(d => ({ d, parts: buildActor(d.pose) }));
+    const parts = (opts.hideActor || sim.type === 'pov') ? [] : actorDefs.map(d => ({
+      d, parts: buildActor(d.pose), heldParts: buildHeldPropParts(d.held, !!d.pose.sit),
+    }));
+    this._lastDebugParts = parts;   // QA：查坐姿/关节角用
     /* QA 句柄：这一帧每个演员的坐态抬升量（回归脚本用它断言「座面高度没被算两遍」） */
     this._lastActors = actorDefs.map(d => ({ sit: !!d.pose.sit, lift: +(d.liftY || 0).toFixed(3), scale: d.scale }));
     let propObjs = (opts.hideActor ? [] : objs.filter(o => o.type === 'prop'));
@@ -1052,7 +1092,12 @@ class WhiteModelRenderer {
        人贴着北墙/格窗站（坐）时整个融进背景，画面上根本看不出那里有人 ——
        实测第 9 镜「周砚初中近景」里主体完全消失，只剩一把空椅子。
        压暗一档就分得开了，也不影响白模「无材质、只读体积」的定位。 */
-    for (const ap of parts) for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 0.86, true, ap.d.alpha == null ? 1 : ap.d.alpha);
+    for (const ap of parts) {
+      const actorAlpha = ap.d.alpha == null ? 1 : ap.d.alpha;
+      for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 0.86, true, actorAlpha);
+      /* 手持道具跟随同一人的位置、朝向、缩放和淡出；否则柳寒走到位了托盘还留在原地 */
+      for (const part of ap.heldParts || []) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 1, true, actorAlpha);
+    }
 
     if (cam.roll) { ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(cam.roll); ctx.translate(-W / 2, -H / 2); }
 
@@ -1200,6 +1245,34 @@ class WhiteModelRenderer {
         ctx.stroke();
       }
       if (useAlpha) ctx.globalAlpha = 1;
+    }
+
+    /* ---- 人物姓名：白模预演也要像场景库一样，名字跟着对应的人走 ---- */
+    if (opts.showNames !== false && parts.length) {
+      const nameFont = Math.max(11, Math.round(Math.min(W, H) / 34));
+      ctx.save();
+      ctx.font = `600 ${nameFont}px system-ui, -apple-system, "Microsoft YaHei", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const ap of parts) {
+        const nm = String(ap.d.name || '').trim();
+        if (!nm || ap.d.ots) continue;
+        const bh = actorBodyOf(ap.d.pose.build || ap.d.pose.buildName).H;
+        const topY = 1.66 * bh * (ap.d.scale || 1) + (ap.d.liftY || 0) + 0.10;
+        const pr = this.project([ap.d.x, topY, ap.d.z], cam, focal, cx, cyv);
+        if (!pr || pr.x < -80 || pr.x > W + 80 || pr.y < -30 || pr.y > H + 30) continue;
+        const tw = ctx.measureText(nm).width;
+        const pw = tw + 14, ph = nameFont + 8;
+        const px = pr.x - pw / 2, py = pr.y - ph - 4;
+        ctx.globalAlpha = Math.max(0.42, Math.min(1, ap.d.alpha == null ? 1 : ap.d.alpha));
+        ctx.fillStyle = isLight ? 'rgba(30,38,56,0.80)' : 'rgba(238,242,250,0.86)';
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(px, py, pw, ph, 6); else ctx.rect(px, py, pw, ph);
+        ctx.fill();
+        ctx.fillStyle = isLight ? '#ffffff' : '#1a2030';
+        ctx.fillText(nm, pr.x, py + ph / 2 + 0.5);
+      }
+      ctx.restore();
     }
 
     if (cam.roll) ctx.restore();

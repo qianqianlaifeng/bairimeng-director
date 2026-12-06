@@ -487,6 +487,39 @@
     top: (ctx, w, d, st) => { slab(ctx, w, d, st); }
   };
 
+  /* ================= 酒具托盘 / 酒壶 / 酒杯 =================
+     剧本里「柳寒双手端着酒具托盘」必须有实体，不能只在台词里出现。
+     三端共用同一套 parts：白模预演、场景库 3D、俯视平面图会同时长出这组道具。 */
+  K.tray = {
+    name: '托盘', w: 0.46, d: 0.32, h: 0.06, color: '#8d5a3b', accent: '#5d3b27',
+    parts: () => [
+      P(0, 0.005, 0, 0.46, 0.03, 0.32, 'main'),
+      P(0, 0.035, -0.15, 0.46, 0.05, 0.02, 'dark'),
+      P(0, 0.035, 0.15, 0.46, 0.05, 0.02, 'dark'),
+      P(-0.22, 0.035, 0, 0.02, 0.05, 0.30, 'dark'),
+      P(0.22, 0.035, 0, 0.02, 0.05, 0.30, 'dark'),
+    ],
+    top: (ctx, w, d, st) => { slab(ctx, w, d, st); det(ctx, st); CIRO(ctx, 0, 0, Math.min(w, d) * 0.32); }
+  };
+  K.winepot = {
+    name: '酒壶', w: 0.14, d: 0.14, h: 0.24, color: '#d9c6a5', accent: '#8d6a4f',
+    parts: () => [
+      C(0, 0, 0, 0.14, 0.18, 0.14, 'main'),
+      C(0, 0.18, 0, 0.10, 0.035, 0.10, 'light'),
+      P(-0.09, 0.13, 0, 0.08, 0.025, 0.025, 'dark'),
+      P(0.09, 0.10, 0, 0.06, 0.09, 0.025, 'dark'),
+    ],
+    top: (ctx, w, d, st) => { slab(ctx, w, d, st); det(ctx, st); CIR(ctx, 0, 0, Math.min(w, d) * 0.32); }
+  };
+  K.wineglass = {
+    name: '酒杯', w: 0.07, d: 0.07, h: 0.10, color: '#e9eef5', accent: '#9aa8bb',
+    parts: () => [
+      C(0, 0, 0, 0.018, 0.055, 0.018, 'dark'),
+      C(0, 0.055, 0, 0.07, 0.045, 0.07, 'light'),
+    ],
+    top: (ctx, w, d, st) => { slab(ctx, w, d, st); det(ctx, st); CIR(ctx, 0, 0, Math.min(w, d) * 0.36); }
+  };
+
   /* ================= 通用方块（兼容旧数据） ================= */
   K.block = {
     name: '方块', w: 1.0, d: 1.0, h: 1.0, color: '#d9b382', accent: '#8d8f94',
@@ -497,7 +530,7 @@
   /* ---------- 导出 ---------- */
   const ORDER = ['table', 'desk', 'coffee', 'chair', 'officechair', 'sofa', 'bed', 'cabinet',
     'shelf', 'tv', 'fridge', 'washer', 'lamp', 'plant', 'tree', 'box', 'pillar', 'door',
-    'window', 'rug', 'counter', 'stairs', 'bench'];
+    'window', 'rug', 'counter', 'stairs', 'bench', 'tray', 'winepot', 'wineglass'];
 
   window.MN_PROP_KINDS = K;
   window.MN_PROP_ORDER = ORDER;
@@ -510,7 +543,8 @@
     '冰箱': 'fridge', '洗衣机': 'washer', '落地灯': 'lamp', '台灯': 'lamp',
     '盆栽': 'plant', '树': 'tree', '箱子': 'box', '木箱': 'box', '木头箱子': 'box',
     '柱子': 'pillar', '门': 'door', '窗': 'window', '地毯': 'rug', '吧台': 'counter',
-    '柜台': 'counter', '楼梯': 'stairs', '长凳': 'bench'
+    '柜台': 'counter', '楼梯': 'stairs', '长凳': 'bench',
+    '托盘': 'tray', '酒具托盘': 'tray', '酒壶': 'winepot', '酒杯': 'wineglass'
   };
   window.MN_PROP_BY_NAME = BY_NAME;
 

@@ -1,5 +1,5 @@
 /* 白日梦导演台 · Service Worker（离线可用） */
-const CACHE = 'bdm-v91-scenelib-body';
+const CACHE = 'bdm-v93-env-image-3d';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const ASSETS = [
   './css/ai3d.css',
   './js/app.js',
   './js/views-ai.js',
+  './js/smart-presets.js',
   './js/views-ai3d.js',
   './js/ai-director.js',
   './js/director-plan.js',
@@ -37,6 +38,7 @@ const ASSETS = [
   './js/h3-parse.js',
   './js/env-import.js',
   './js/env-import-ui.js',
+  './js/env-to-space.js',
   './js/tear-down.js',
   './js/views-teardown.js',
   './js/ai-scene.js',

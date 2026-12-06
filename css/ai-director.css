@@ -60,6 +60,34 @@
 .ai-cast li { display: flex; align-items: center; gap: 6px; }
 .ai-cast .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
 
+/* 智能预设：像 q.qaigc.com 的机位/动作 chip 一样，一点即用 */
+.ai-presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.ai-preset { display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  padding: 9px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--panel2); color: var(--text); cursor: pointer; text-align: left; transition: .15s; }
+.ai-preset:hover { border-color: var(--acc); background: var(--chip-bg); }
+.ai-preset.active { border-color: var(--acc); background: var(--chip-bg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acc) 35%, transparent); }
+.ai-preset b { font-size: 12.5px; font-weight: 700; }
+.ai-preset small { font-size: 10.5px; color: var(--dim); }
+
+/* v1.26.3 横版场景图 → 3D：把入口摆在导演台上，一点就转，不用去场景库找按钮 */
+.ai-env3d { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  min-height: 88px; padding: 12px; border: 1.5px dashed var(--border-hi, var(--border));
+  border-radius: var(--radius-sm); background: var(--panel2); cursor: pointer; text-align: center;
+  font-size: 12px; line-height: 1.6; transition: .15s; outline: none; }
+.ai-env3d:hover, .ai-env3d.on, .ai-env3d:focus-visible { border-color: var(--acc); background: var(--chip-bg); }
+.ai-env3d-ico { font-size: 22px; line-height: 1; }
+.ai-env3d-link { color: var(--acc); font-weight: 650; text-decoration: underline; text-underline-offset: 2px; }
+.ai-env3d .dim { font-size: 10.5px; }
+.ai-env3d-out:not(:empty) { margin-top: 9px; }
+.ai-env-result { display: flex; flex-direction: column; gap: 4px; padding: 9px 11px;
+  border: 1px solid var(--border); border-left: 3px solid var(--acc);
+  border-radius: var(--radius-sm); background: var(--panel2); font-size: 11.5px; line-height: 1.6; }
+.ai-env-result b { font-weight: 700; }
+.ai-env-result .dim { font-size: 10.5px; }
+.ai-env-pal { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; color: var(--dim); }
+.ai-env-sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; border: 1px solid var(--border); vertical-align: middle; }
+
 @media (max-width: 720px) {
   .ai-card { padding: 13px; }
   .ai-assets { grid-template-columns: 1fr 1fr; }

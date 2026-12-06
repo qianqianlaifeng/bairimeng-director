@@ -80,7 +80,7 @@ const appEl = el(`<div class="app">
       <button class="btn btn-ghost btn-sm" id="btnCheckin">📅 签到</button>
     </header>
     <div class="content" id="viewRoot"></div>
-    <footer class="foot dim">白日梦导演台 v1.26.1 · 宫格图一键出整张 / AI 导演台真搭景摆位走位 / 白模人物按场景库建模 · 数据仅存于本机浏览器 · 纯前端，可离线使用</footer>
+    <footer class="foot dim">白日梦导演台 v1.26.3 · 宫格图一键出整张 / AI 导演台真搭景摆位走位 / 横版场景图一键转 3D · 数据仅存于本机浏览器 · 纯前端，可离线使用</footer>
   </main>
 </div>`);
 document.body.appendChild(appEl);

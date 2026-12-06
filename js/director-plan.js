@@ -21,6 +21,7 @@ import { callAI, sizeByKey, moveByKey, angleByKey } from './breakdown.js';
 import { mnToShotScene } from './builder.js';
 import { planShot, planProject, SIZE_CAM, ASPECT, camFromEye, camToAz } from './auto-build.js';
 import { parseSpace, castFromText, propCenter } from './space-parse.js';
+import { mergeEnvSpace } from './env-to-space.js';
 
 /* ---------------- 一、去噪（保留全局设定，但不再污染每一镜） ---------------- */
 /* 视频提示词里「不是画面」的部分：风格锁 / 负向 / 音轨 / 分辨率 / 水印。
@@ -291,6 +292,35 @@ function bodyBuildOf(p, text) {
   if (/清瘦|消瘦|瘦削|瘦弱|纤细|身形偏瘦/.test(s)) return '瘦';
   return p && p.build ? p.build : '标准';
 }
+/* 台词里明写「双手端着酒具托盘 / 托盘端在身前」时，托盘必须真的出现在手里。
+   镜头落到桌面时（挪正酒壶酒杯 / 把酒交待在桌上）再转成桌面酒具，不凭空消失。 */
+function winePropsFor(shot, persons, space) {
+  const text = [shot && shot.desc, shot && shot.dialogue, shot && shot.action, shot && shot.space].filter(Boolean).join(' ');
+  if (!/托盘|酒具|酒壶|酒杯/.test(text)) return { heldBy: '', tableProps: [] };
+  let carrier = '';
+  for (const n of ['柳寒', '姜扬', '周砚初', '谢宁']) {
+    if (text.indexOf(n) >= 0 && persons.some(p => p.name === n)) { carrier = n; break; }
+  }
+  if (!carrier) {
+    const walker = persons.find(p => p.path && p.path.length >= 2) || persons[0];
+    carrier = walker ? walker.name : '';
+  }
+  const onTable = /桌上|放到桌|放稳|交待在桌上|挪正|按了按盘沿/.test(text);
+  const tableProps = [];
+  if (onTable && space && space.table) {
+    const c = propCenter(space.table);
+    const H = +space.table.h || 0.75;
+    const add = (id, name, kind, w, d, h, dx, dz) => tableProps.push({
+      id, name, kind, x: +(c.x + dx - w / 2).toFixed(2), y: +(c.y + dz - d / 2).toFixed(2),
+      w, d, h, rot: 0, color: '', hidden: false, liftY: H + 0.02,
+    });
+    add('pv-tray', '酒具托盘（桌面）', 'tray', 0.46, 0.32, 0.06, 0.42, 0.18);
+    add('pv-pot', '酒壶（桌面）', 'winepot', 0.14, 0.14, 0.24, 0.38, 0.18);
+    add('pv-cup1', '酒杯（桌面左）', 'wineglass', 0.07, 0.07, 0.10, 0.53, 0.14);
+    add('pv-cup2', '酒杯（桌面右）', 'wineglass', 0.07, 0.07, 0.10, 0.53, 0.24);
+  }
+  return { heldBy: onTable ? '' : carrier, tableProps };
+}
 
 /**
  * 把「解析好的空间」直接换成导演台原生 mnState。
@@ -300,6 +330,7 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
   const aspect = opts.aspect || '16:9';
   const room = space.room;
   const hintText = String(opts.text || (space && space.hint) || '');
+  const wine = winePropsFor(shot, space.persons || [], space);
   const persons = (space.persons || []).map((p, i) => {
     const build = bodyBuildOf(p, hintText);
     return {
@@ -308,17 +339,15 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
       color: p.color || colorOf(p.name), pose: p.pose || '站立',
       face: p.face == null ? 1 : p.face, faceDir: p.faceDir || 0,
       jump: p.jump || 0, hidden: false,
+      ...(p.name === wine.heldBy ? { held: [{ kind: 'tray', name: '酒具托盘（手持）' }] } : {}),
       ...(p.seatH != null ? { sitH: p.seatH, sitOn: null } : {}),
       ...(p.path && p.path.length >= 2 ? { path: p.path, speed: 1.1 } : {}),
     };
   });
-  const props = (space.props || []).map(p => {
-    const c = propCenter(p);
-    return {
-      id: p.id, name: p.name, kind: p.kind, x: p.x, y: p.y, w: p.w, d: p.d, h: p.h,
-      rot: p.rot, color: '', hidden: false,
-    };
-  });
+  const props = (space.props || []).map(p => ({
+    id: p.id, name: p.name, kind: p.kind, x: p.x, y: p.y, w: p.w, d: p.d, h: p.h,
+    rot: p.rot, color: '', hidden: false,
+  })).concat(wine.tableProps || []);
   const lights = (space.props || []).filter(p => p.__lamp).map((p, i) => ({
     id: 'l' + i, name: '纸灯笼', x: propCenter(p).x, y: propCenter(p).y, color: '#ffd9a0', hidden: false,
   }));
@@ -664,8 +693,11 @@ export function applyPlan(store, plan, opts = {}) {
   const p = store.active;
   if (!p) throw new Error('先到项目台打开一个项目');
   const replace = !!opts.replace;
-  /* ① 空间只解析一次，整场共用 */
-  const space = parseSpace(plan.space || {}, { text: plan.clean || '', aspect: p.aspect });
+  /* ① 空间只解析一次，整场共用
+     ★ v1.26.3：上传过场景图时以图反推的景为准；图里没给全的（本地起手景没人没家具）
+       用剧本解析结果补齐，别让故事板拍到一间空房。 */
+  const parsed = parseSpace(plan.space || {}, { text: plan.clean || '', aspect: p.aspect });
+  const space = opts.space ? mergeEnvSpace(opts.space, parsed) : parsed;
   /* ② 写镜头 */
   const shots = plan.shots.map(s => ({
     desc: s.desc, dialogue: s.dialogue, duration: s.duration,
@@ -721,7 +753,7 @@ export function applyPlan(store, plan, opts = {}) {
   return {
     n, built, removed: (plan.removed || []).length, beats: (plan.beats || []).length,
     persons: (space.persons || []).map(x => x.name),
-    room: space.roomKind ? space.roomKind.name : '', space,
+    room: space.roomKind ? space.roomKind.name : '', space, fromEnv: !!(space && space.__fromEnv),
   };
 }
 

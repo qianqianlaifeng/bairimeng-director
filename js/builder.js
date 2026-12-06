@@ -147,7 +147,7 @@ export function mnToShotScene(st) {
     const kind = window.MN_kindOf ? window.MN_kindOf(p) : (p.kind || null);
     if (kind && window.MN_PROP_KINDS && window.MN_PROP_KINDS[kind] && window.MN_propCenter) {
       const ct = window.MN_propCenter(p);
-      push({ type: 'prop', shape: 'kind', kind, id: p.id, name: p.name || '', x: ct.x, z: ct.y, w, d, h, rot: -((+p.rot || 0)), scale: 1 });
+      push({ type: 'prop', shape: 'kind', kind, id: p.id, name: p.name || '', x: ct.x, z: ct.y, w, d, h, rot: -((+p.rot || 0)), scale: 1, liftY: Math.max(0, +p.liftY || 0) });
       return;
     }
     /* 按长宽高比例认回原始形状：桌/沙发/门/窗/树/柱 —— 预演时还原真实家具，
@@ -164,7 +164,7 @@ export function mnToShotScene(st) {
     const shape = (bestErr < 0.3) ? best[0] : 'box';
     const base = shape === 'box' ? 0.8 : best[1];
     const s = Math.min(3, Math.max(0.3, w / base));
-    push({ type: 'prop', shape, id: p.id, name: p.name || '', x: (+p.x || 0) + w / 2, z: (+p.y || 0) + d / 2, rot: 0, scale: s });
+    push({ type: 'prop', shape, id: p.id, name: p.name || '', x: (+p.x || 0) + w / 2, z: (+p.y || 0) + d / 2, rot: 0, scale: s, liftY: Math.max(0, +p.liftY || 0) });
   });
   (sc.persons || []).forEach(pe => {
     if (pe.hidden) return;
@@ -190,6 +190,8 @@ export function mnToShotScene(st) {
       /* 非主体人物半透明：白模没有景深，旁边的人比主体还大时会抢戏 */
       alpha: pe.dim ? 0.30 : 1,
       color: pe.color || '#2e7cf6', name: pe.name || '',
+      /* 手持道具：柳寒端的酒具托盘必须跟着人走，不能只写在台词里 */
+      ...(pe.held && pe.held.length ? { held: pe.held.map(h => ({ ...h })) } : {}),
       /* 逐关节角度带给白模预演，不然导演台里摆好的动作一进预演就打回原形 */
       ...(pe.joints && Object.keys(pe.joints).length ? { joints: Object.assign({}, pe.joints) } : {}),
       ...(hasPath ? { path: pathPts, speed: +pe.speed || 1.2 } : {}),
