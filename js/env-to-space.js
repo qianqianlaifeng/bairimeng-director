@@ -12,7 +12,7 @@
  *   房间/道具 x,y = 未旋转本地框左上角；人物 x,y = 脚底中心；墙 = 两端点。
  *   rot: 0 朝右(+x)、90 朝下(+y)、180 朝左、270 朝上。
  * ============================================================ */
-import { roomOf, propCenter } from './space-parse.js';
+import { roomOf, propCenter, separatePersons } from './space-parse.js';
 
 const num = (v, d = 0) => { const n = +v; return isFinite(n) ? n : d; };
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -74,8 +74,8 @@ export function envSceneToSpace(scene = {}, opts = {}) {
       color: p.color || '',
       face: p.face == null ? 1 : p.face, faceDir: num(p.faceDir),
       ...(sit ? { seatH: clamp(num(p.sitH, 0.46), 0.2, 1.4), sitOn: null } : {}),
-      ...(isArr(p.path) && p.path.length >= 2 ? { path: p.path.map(q => ({ x: num(q.x), y: num(q.y) })), speed: num(p.speed, 1.1) } : {}),
-      ...(isArr(p.held) && p.held.length ? { held: p.held.map(h => ({ ...h })) } : {}),
+      ...(isArr(p.path).length >= 2 ? { path: isArr(p.path).map(q => ({ x: num(q.x), y: num(q.y) })), speed: num(p.speed, 1.1) } : {}),
+      ...(isArr(p.held).length ? { held: isArr(p.held).map(h => ({ ...h })) } : {}),
       hidden: false,
     };
   });
@@ -98,6 +98,10 @@ export function envSceneToSpace(scene = {}, opts = {}) {
     note: '按场景图视角还原',
   };
 
+  /* ★ 防穿模：看图反推时 AI 常把人直接摆在桌子/柜子里，或者两个人叠在一起。
+     和剧本搭景走同一套分离算法：站着的人推开，坐着的人只微调，门/窗/灯笼不算障碍。 */
+  if (persons.length) separatePersons(persons, props, room);
+
   return {
     room, walls, props, persons, camera, table, heroChair, seatProps, doors,
     roomKind: rk, hint,
@@ -116,7 +120,7 @@ export function mergeEnvSpace(env, parsed) {
   const persons = isArr(env.persons).length ? env.persons : (parsed.persons || []);
   const walls = isArr(env.walls).length ? env.walls : (parsed.walls || []);
   const seatProps = props.filter(p => /chair|stool|sofa|bench|椅|墩|凳|座/.test(textOf(p)));
-  return {
+  const merged = {
     ...env,
     /* 场景语义以剧本为准：用户常先传图再写剧本，传图时没有文字可判，
        roomOf 会落回默认房型；这里用剧本解析出的房型把名称纠正回来。 */
@@ -131,6 +135,9 @@ export function mergeEnvSpace(env, parsed) {
     hint: [env.hint, parsed.hint].filter(Boolean).join(' '),
     __fromEnv: true,
   };
+  /* 合并后 props 可能换了来源（本地起手景的家具来自剧本），再分离一次 */
+  if (persons.length) separatePersons(persons, props, env.room);
+  return merged;
 }
 
 export { propCenter };

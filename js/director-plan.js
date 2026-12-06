@@ -383,7 +383,12 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
     const isGroup = subjName === '全场中心' || /四人同框|双人|两人|二人|众人|全员|全场/.test(
       String((shot && shot.desc) || '') + ' ' + String((shot && shot.angleNote) || '')
     );
-    if (!isGroup) persons.forEach(pp => { pp.dim = pp.name !== subjName; });
+    if (!isGroup) persons.forEach(pp => {
+      /* 过肩镜的前景人物不淡出：真人过肩镜里前景肩背是实的（还带虚化），
+         半透明反而像鬼影，观感上比"人穿模"更像穿帮。 */
+      const isFg = !!(overShoulder && pp.name === overShoulder.name);
+      pp.dim = (pp.name !== subjName) && !isFg;
+    });
   }
   const sz = SIZE_CAM[shot && shot.shotSize] || SIZE_CAM.MS;
   const dist0 = sz.dist;
@@ -418,12 +423,13 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
       if (sl > 0.15) { vx = sx / sl; vy = sy / sl; }
     }
     let d = dist0 * (distMul || 1);
-    /* 过肩要把 X 也包进来：机位到主体的距离必须比「机位到 X」更远，
-       否则 X 会跑到镜头背后，前景又没了。 */
+    /* 过肩机位：站到 X 斜后方 —— 沿「主体 → X」方向退到 X 身后 0.72m。
+       ⚠ 以前是 d = toX + 1.35（机位离 X 有 1.35m）：中近景 27° 的窄视野下，
+       X 会被挤到画面角落、只剩一个头顶顶在边上 —— 前景肩头根本没进画面，
+       那不是过肩镜，是「主体 + 画面一角一颗头」。 */
     if (overShoulder) {
       const toX = Math.hypot(overShoulder.x - tx, overShoulder.y - tz);
-      /* 机位到 X 至少留 1.35m：留 0.55m 时 X 是个贴脸的大后背，糊掉整幅画面 */
-      d = Math.max(d, toX + 1.35);
+      d = Math.max(d * 0.85, toX + 0.72);
     }
     let fovNow = sz.fov;
     /* ★ 自动构图贴合：按真实站位反推「要退到多远才装得下」 */
@@ -433,15 +439,25 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
     }
     let ex = tx + vx * d, ey = tz + vy * d;
     /* 过肩必须偏轴：正对着 X 的后背退，X 会正好盖住主体，画面变「一个后背」。
-       侧移量按「固定米数」算（0.45m），不能按 d 的比例 ——
-       X 离机位比主体近得多，同样的比例侧移在他那儿会被放大成整个画面外。 */
-    if (overShoulder && !dx) dx = -0.11 / Math.max(0.5, d);
-    if (dx) { ex += -vy * dx * d; ey += vx * dx * d; }
+       侧移量按「固定米数」算，不能按 d 的比例 —— X 离机位比主体近得多，
+       同样的比例侧移在他那儿会被放大成整个画面外。 */
+    if (overShoulder) {
+      /* 固定侧偏 0.24m：X 的肩背落在画面 1/4 处（正后方会糊住主体）。
+         侧偏方向取「主体 → X」方向的左手侧，X 就落在画面左侧前景。 */
+      const s = 0.24 / Math.max(0.6, d);
+      ex += -vy * s * d; ey += vx * s * d;
+    } else if (dx) { ex += -vy * dx * d; ey += vx * dx * d; }
     const ang = pickBy(ANGLE_WORDS, String((shot && shot.angleNote) || '') + ' ' + (shot && shot.angle || ''), shot && shot.angle || 'eye');
     let h = baseH + (hAdd || 0);
     if (ang === 'low') h = Math.min(h, 1.02);
     if (ang === 'high') h = Math.max(h, 2.35);
     if (ang === 'bird') h = 3.6;
+    /* 过肩：机位压到 X 的肩高附近，视线才平 —— 原来 1.8m 俯拍坐着的 X，
+       画面下沿正好切在他头顶上，前景只剩「一颗头」。 */
+    if (overShoulder) {
+      const shH = (+overShoulder.sitH || 0) > 0.05 ? 1.06 : 1.42;
+      h = Math.min(h, shH + 0.30);
+    }
     /* ★ 两道保险，缺一个画面就不能看：
        ① 眼位必须落在房间内 —— 以前柳寒站在门边桌沿（房间近端），
           「从房间中心反方向退 2.5m」直接退到南墙外面，

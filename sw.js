@@ -1,5 +1,5 @@
 /* 白日梦导演台 · Service Worker（离线可用） */
-const CACHE = 'bdm-v93-env-image-3d';
+const CACHE = 'bdm-v94-clipfix';
 const ASSETS = [
   './',
   './index.html',

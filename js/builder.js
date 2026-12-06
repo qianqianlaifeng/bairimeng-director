@@ -187,8 +187,9 @@ export function mnToShotScene(st) {
          坐着的人在白模里按「站在地面」画，画面上就是一个空椅子旁边站着个人。
          现在只看 sitH 本身有没有值。 */
       sitH: Math.max(0, Math.min(1.6, +pe.sitH || 0)),
-      /* 非主体人物半透明：白模没有景深，旁边的人比主体还大时会抢戏 */
-      alpha: pe.dim ? 0.30 : 1,
+      /* 非主体人物半透明：白模没有景深，旁边的人比主体还大时会抢戏。
+         0.22 比 0.30 更接近真实景深虚化后的存在感 —— 0.30 时边缘的人看着像鬼影。 */
+      alpha: pe.dim ? 0.22 : 1,
       color: pe.color || '#2e7cf6', name: pe.name || '',
       /* 手持道具：柳寒端的酒具托盘必须跟着人走，不能只写在台词里 */
       ...(pe.held && pe.held.length ? { held: pe.held.map(h => ({ ...h })) } : {}),

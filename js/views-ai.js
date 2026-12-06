@@ -229,6 +229,16 @@ export function renderAiDirector(container, payload = {}) {
       const res = await window.ENV_IMPORT.fromFile(file, { mode: 'auto', hint, settings: store.settings });
       envRes = res;
       envSpace = envSceneToSpace(res.obj.scene || {}, { text: hint });
+      /* 防穿模的修正同步写回 3D：否则同一批人在 3D 里穿进家具、在故事板里却正常 */
+      if (res.obj.scene && envSpace && envSpace.persons && envSpace.persons.length) {
+        const fixed = {};
+        envSpace.persons.forEach(q => { fixed[q.name] = q; });
+        res.obj.scene.persons = (res.obj.scene.persons || []).map(p => {
+          const q = fixed[p.name];
+          if (!q) return p;
+          return { ...p, x: q.x, y: q.y, rot: q.rot, ...(q.seatH != null ? { sitH: q.seatH } : {}) };
+        });
+      }
       $('aiEnvTip').textContent = '场景已反推，正在装进 3D 场景库…';
       const msg = await ensureDirector().then(() => window.ENV_IMPORT.applyToDirector(res));
       /* 刚导入的景本来就还没保存，别让「直接返回」再二次确认 —— 看一眼就能一键回导演台 */
