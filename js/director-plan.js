@@ -283,6 +283,14 @@ function colorOf(name) {
   for (let i = 0; i < s.length; i++) h = (h * 131 + s.charCodeAt(i)) >>> 0;
   return PALETTE[h % PALETTE.length];
 }
+/* 体型也跟着剧本走：没写明就按标准成年人；小孩/胖/瘦别再一律同样身材 */
+function bodyBuildOf(p, text) {
+  const s = [p && p.build, p && p.name, p && p.on, text].filter(Boolean).join(' ');
+  if (/小孩|幼童|少年|童儿|孩童/.test(s)) return '小孩';
+  if (/魁梧|壮汉|肥胖|胖大|敦实|膀大腰圆/.test(s)) return '胖';
+  if (/清瘦|消瘦|瘦削|瘦弱|纤细|身形偏瘦/.test(s)) return '瘦';
+  return p && p.build ? p.build : '标准';
+}
 
 /**
  * 把「解析好的空间」直接换成导演台原生 mnState。
@@ -291,12 +299,19 @@ function colorOf(name) {
 export function buildSceneFromPlan(space, shot, opts = {}) {
   const aspect = opts.aspect || '16:9';
   const room = space.room;
-  const persons = (space.persons || []).map((p, i) => ({
-    id: 'a' + i, name: p.name, x: p.x, y: p.y, rot: p.rot,
-    color: colorOf(p.name), pose: p.pose || '站立', face: 1, faceDir: 0, jump: 0, hidden: false,
-    ...(p.seatH != null ? { sitH: p.seatH, sitOn: null } : {}),
-    ...(p.path && p.path.length >= 2 ? { path: p.path, speed: 1.1 } : {}),
-  }));
+  const hintText = String(opts.text || (space && space.hint) || '');
+  const persons = (space.persons || []).map((p, i) => {
+    const build = bodyBuildOf(p, hintText);
+    return {
+      id: 'a' + i, name: p.name, x: p.x, y: p.y, rot: p.rot,
+      build, buildName: build,
+      color: p.color || colorOf(p.name), pose: p.pose || '站立',
+      face: p.face == null ? 1 : p.face, faceDir: p.faceDir || 0,
+      jump: p.jump || 0, hidden: false,
+      ...(p.seatH != null ? { sitH: p.seatH, sitOn: null } : {}),
+      ...(p.path && p.path.length >= 2 ? { path: p.path, speed: 1.1 } : {}),
+    };
+  });
   const props = (space.props || []).map(p => {
     const c = propCenter(p);
     return {
@@ -330,11 +345,22 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
      以前拿 cam.h（1.5）直接减 0.42 会掉到 0.64m，等于蹲在地上仰拍桌底。 */
   const seatShift = (subj && subj.__seat) ? -0.42 : 0;
   const subjName = (subj && subj.name) ? subj.name : "全场中心";
+  /* 单人 / 双人镜头里，其余在场人物淡出。
+     房间只有六米见方，中近景必然把旁边的人也框进来，而他们往往离机位更近、
+     在画面上比主体还大 —— 实测第 9 镜（周砚初中近景）里谢宁的头占掉画面右侧三分之一，
+     主体只剩一个小头。真人拍摄靠浅景深虚化解决，白模没有景深，就用半透明代替。
+     「全场中心 / 多人同框」不淡：那种镜头本来就要所有人都在。 */
+  {
+    const isGroup = subjName === '全场中心' || /四人同框|双人|两人|二人|众人|全员|全场/.test(
+      String((shot && shot.desc) || '') + ' ' + String((shot && shot.angleNote) || '')
+    );
+    if (!isGroup) persons.forEach(pp => { pp.dim = pp.name !== subjName; });
+  }
   const sz = SIZE_CAM[shot && shot.shotSize] || SIZE_CAM.MS;
   const dist0 = sz.dist;
   /* 景别自带机位高度与瞄准高度 —— 别再用 space.camera.h（那是默认机位，不是这一镜的） */
   const baseH = sz.h;
-  const baseAim = sz.aim + (seatShift ? seatShift * 0.55 : 0);
+  const baseAim = sz.aim + (seatShift ? seatShift * 0.35 : 0);
   const move = (moveByKey[shot && shot.cameraMove] || {}).key || 'static';
   /* 多人同框（「四人同框」「双人中景」「众人」「全场」）：中景 2.5m 的视野只有约 2.1m 宽，
      而四个人的站位能横跨 3m 以上 —— 不自动退远就永远只拍得到其中两三个，
@@ -446,21 +472,47 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
       if (best && best.sc < blk.score) { px = best.x; pz = best.z; }
       else if (blk.p) h = Math.max(h, Math.min(2.6, (+blk.p.h || 0.9) + 0.4));
     }
-    /* 隔桌拍摄：主体坐在桌子另一侧时，机位只能架到桌面上方（真人拍摄也是这么干的），
-       但 1.5m 的机位贴着桌沿，桌面会把人的下半身整片切掉、只剩一个头。
-       这种时候自动抬高一档，让桌沿落到画面下沿之外。 */
-    {
-      let overTable = false;
-      for (const p of props) {
-        if (p.hidden) continue;
-        if ((+p.h || 0) > 1.1) continue;                 // 只认矮的桌面类
-        const w = Math.abs(+p.w || 0.6), d = Math.abs(+p.d || 0.6);
-        if (w * d < 1.2) continue;                       // 只认大件
-        const c = propCenter(p);
-        const r = Math.max(w, d) / 2 + 0.15;
-        if (Math.hypot(px - c.x, pz - c.y) < r) { overTable = true; break; }
+    /* 隔桌拍摄：主体坐在桌子另一侧时，机位只能架到桌面上方（真人拍摄也是这么干的）。
+       ⚠ 这里以前是「把机位抬高 0.30」，结果机位高了、瞄准点没动 → 变成俯拍，
+       人整个沉到画面下半部，桌沿反而切得更狠。
+       正确做法是**抬瞄准点**：中近景本来就该拍胸口以上，桌沿挡住下半身是正常的，
+       只要把看向高度提到人的上半身，画面里就是完整的头肩。 */
+    let overTable = false;
+    for (const p of props) {
+      if (p.hidden) continue;
+      if ((+p.h || 0) > 1.1) continue;                 // 只认矮的桌面类
+      const w = Math.abs(+p.w || 0.6), d = Math.abs(+p.d || 0.6);
+      if (w * d < 1.2) continue;                       // 只认大件
+      const c = propCenter(p);
+      const r = Math.max(w, d) / 2 + 0.15;
+      if (Math.hypot(px - c.x, pz - c.y) < r) { overTable = true; break; }
+    }
+        if (overTable) {
+      /* 坐在桌后的人：机位架在桌子上方时，桌面会把整个下半身吃掉，
+         只留一个头浮在桌沿上（实测）。真人拍摄拍桌边坐者的中近景，
+         机器是**挪到桌子侧面**拍的 —— 视线不穿过桌面，人的上半身就完整了。
+         这里直接把机位搬到主体侧方 1.7m，左右各试一次，取「其他人离得更远」的那侧
+         （离配角近的那侧会让配角在画面上比主体还大）。 */
+      h = Math.max(h, baseH + 0.30);
+      const sideD = 1.7;
+      const cands = [
+        { x: clampX(px - uz * sideD), z: clampZ(pz + ux * sideD) },
+        { x: clampX(px + uz * sideD), z: clampZ(pz - ux * sideD) },
+      ];
+      let bestC = null, bestScore = -1;
+      for (const c of cands) {
+        /* 打分：离主体别太近也别太远（1.2~2.6 最佳），离其他人物越远越好 */
+        const dS = Math.hypot(c.x - tx, c.z - tz);
+        if (dS < 1.1 || dS > 2.9) continue;
+        let near = 99;
+        for (const q of liveP) {
+          if (q.name === subjName) continue;
+          near = Math.min(near, Math.hypot(c.x - q.x, c.z - q.y));
+        }
+        const score = Math.min(6, near);
+        if (score > bestScore) { bestScore = score; bestC = c; }
       }
-      if (overTable) h = Math.max(h, baseH + 0.30);
+      if (bestC) { px = bestC.x; pz = bestC.z; }
     }
     return { eye: [px, h, pz], tgt: [tx, baseAim, tz], fov: fovNow };
   };

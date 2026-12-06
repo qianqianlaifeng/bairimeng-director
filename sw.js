@@ -1,5 +1,5 @@
 /* 白日梦导演台 · Service Worker（离线可用） */
-const CACHE = 'bdm-v90-blockshot-fix';
+const CACHE = 'bdm-v91-scenelib-body';
 const ASSETS = [
   './',
   './index.html',

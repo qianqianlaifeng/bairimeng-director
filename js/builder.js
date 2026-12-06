@@ -78,7 +78,10 @@ export function shotSceneToMn(scene, shot) {
       st.scene.persons.push({
         id: uid(), name: o.name || '人物', x: o.x, y: o.z, sitH: Math.max(0, Math.min(1.6, +o.sitH || 0)),
         rot: ((90 - (+o.rot || 0)) % 360 + 360) % 360, scale: Math.max(0.3, Math.min(3, +o.scale || 1)),
-        color: o.color || '#2e7cf6', pose: P2A[o.action] || '站立', face: 1, faceDir: 0, jump: 0, hidden: false,
+        /* 白模现在直接用场景库体型建模，H 由 buildActor 内部乘，读回导演台绝不能再乘一次 */
+        build: o.build || o.buildName || '标准', buildName: o.buildName || o.build || '标准',
+        color: o.color || '#2e7cf6', pose: P2A[o.action] || '站立',
+        face: o.face == null ? 1 : o.face, faceDir: o.faceDir || 0, jump: o.jump || 0, hidden: false,
         ...(o.joints && Object.keys(o.joints).length ? { joints: Object.assign({}, o.joints) } : {}),
       });
     }
@@ -171,14 +174,21 @@ export function mnToShotScene(st) {
     const hasPath = pathPts.length >= 2;
     push({
       type: 'actor', id: pe.id, name: pe.name || '', x: +pe.x || 0, z: +pe.y || 0,
-      rot: ((90 - (+pe.rot || 0)) % 360 + 360) % 360, scale: Math.max(0.3, Math.min(3, +pe.scale || 1)) * (((window.MN3D && window.MN3D.BODIES && window.MN3D.BODIES[pe.build || '标准']) || { H: 1 }).H),
+      /* scale 只保留用户拖的整体放大；体型 H 交给白模里的 BODIES 处理，避免小孩/胖瘦被算两遍 */
+      rot: ((90 - (+pe.rot || 0)) % 360 + 360) % 360, scale: Math.max(0.3, Math.min(3, +pe.scale || 1)),
       action: hasPath ? 'walk' : (A2P[pe.pose] || 'stand'),
+      /* 场景库人物建模字段：体型 / 主色 / 脸大小 / 转头 / 姿势名，一条都不能丢 */
+      build: pe.build || pe.buildName || '标准', buildName: pe.buildName || pe.build || '标准',
+      face: pe.face == null ? 1 : pe.face, faceDir: pe.faceDir || 0,
+      poseName: pe.pose || '站立', jump: pe.jump || 0,
       /* 坐在家具上：把坐面高度带给白模，预演里人才不会陷进椅子。
          ⚠ 以前写成 `pe.sitOn ? 取值 : 0`，而 space-parse 给的 sitOn 一直是 null
          （它只记了 `on: '主位高背椅'` 这个名字），于是坐姿高度被无条件丢掉 ——
          坐着的人在白模里按「站在地面」画，画面上就是一个空椅子旁边站着个人。
          现在只看 sitH 本身有没有值。 */
       sitH: Math.max(0, Math.min(1.6, +pe.sitH || 0)),
+      /* 非主体人物半透明：白模没有景深，旁边的人比主体还大时会抢戏 */
+      alpha: pe.dim ? 0.30 : 1,
       color: pe.color || '#2e7cf6', name: pe.name || '',
       /* 逐关节角度带给白模预演，不然导演台里摆好的动作一进预演就打回原形 */
       ...(pe.joints && Object.keys(pe.joints).length ? { joints: Object.assign({}, pe.joints) } : {}),

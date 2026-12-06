@@ -395,7 +395,10 @@ function placePeople(people, scene, room, o) {
     const p = {
       id: uid('a'), name: pe.name, x: +x.toFixed(2), y: +y.toFixed(2),
       rot, color: pe.color || '#2e7cf6', pose,
-      face: 1, faceDir: 0, jump: 0, hidden: false,
+      /* 场景库体型：外部传了就沿用，没传就标准成年人身材 */
+      build: pe.build || pe.buildName || '标准', buildName: pe.buildName || pe.build || '标准',
+      face: pe.face == null ? 1 : pe.face, faceDir: pe.faceDir || 0,
+      jump: pe.jump || 0, hidden: false,
     };
     /* 落座交给导演台自己的 seatPerson：位置 / 朝向 / 坐面高一次算好，格式和手动摆的完全一致 */
     if (sat && window.MN_LAYOUT && window.MN_LAYOUT.seatPerson) {

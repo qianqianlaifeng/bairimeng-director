@@ -17,6 +17,52 @@ const easeOut = t => 1 - Math.pow(1 - t, 3);
 /* 把角度归一到 (-π, π]，用于求 yaw 的最短角差 */
 const wrapPi = a => { a = a % (Math.PI * 2); if (a > Math.PI) a -= Math.PI * 2; if (a < -Math.PI) a += Math.PI * 2; return a; };
 
+/* ---------- 场景库人物建模规则（与 miaoning3d.js 同一套） ----------
+ * 白模以前另起炉灶画「方块小人」，用户一眼就看出来不是场景库搭出来的人。
+ * 这里把场景库的体型 / 姿势 / 肤色派生 / 关节口径搬过来，只是几何精度按
+ * Canvas 2D 画家算法降一档；字段和数值口径必须和 3D 场景库一致。 */
+const ACTOR_BODIES = {
+  '标准': { H: 1.00, W: 1.00, D: 1.00, L: 1.00, HEAD: 1.00, waist: 1.00 },
+  '瘦':   { H: 1.03, W: 0.84, D: 0.90, L: 0.78, HEAD: 0.96, waist: 0.86 },
+  '胖':   { H: 0.99, W: 1.26, D: 1.24, L: 1.34, HEAD: 1.04, waist: 1.20 },
+  '小孩': { H: 0.66, W: 0.90, D: 0.92, L: 0.88, HEAD: 1.40, waist: 1.12 },
+};
+function actorBodyOf(name) {
+  const lib = (typeof window !== 'undefined' && window.MN3D && window.MN3D.BODIES) || null;
+  return (lib && lib[name]) || ACTOR_BODIES[name] || ACTOR_BODIES['标准'];
+}
+/* 角度口径与场景库一致：正 = 向前摆，负 = 向后弯；单位度，落到白模关节时取负号 */
+const ACTOR_POSES = {
+  '走路': { hipL: 0.48, hipR: -0.48, kneeL: -0.30, kneeR: -0.05, shL: -0.34, shR: 0.34, elL: -0.28, elR: -0.28, dy: -0.04 },
+  '运动': { hipL: 0.85, hipR: -0.85, kneeL: -0.95, kneeR: -0.25, shL: -0.75, shR: 0.75, elL: -0.85, elR: -0.85, lean: 0.14, dy: -0.10 },
+  '招手': { shR: 2.05, elR: 0.75, shL: 0.12, elL: -0.2 },
+  '坐下': { sit: true, hipL: 1.45, hipR: 1.45, kneeL: -1.42, kneeR: -1.42, shL: 0.55, shR: 0.55, elL: -0.5, elR: -0.5, dy: -0.28 },
+  '躺下': { lie: true, hipL: 0.06, hipR: -0.06, dy: 0.18 },
+  '站立': { shL: 0.04, shR: 0.04, elL: -0.06, elR: -0.06 },
+};
+const ACTOR_JOINT_KEYS = ['lean', 'shL', 'shR', 'elL', 'elR', 'hipL', 'hipR', 'kneeL', 'kneeR'];
+function actorPoseDeg(name, joints) {
+  const out = Object.assign({}, ACTOR_POSES[name] || ACTOR_POSES['站立']);
+  const j = (joints && typeof joints === 'object') ? joints : {};
+  for (const k of ACTOR_JOINT_KEYS) if (j[k] != null && isFinite(+j[k])) out[k] = +j[k];
+  return out;
+}
+/* 场景库：坐到家具上时整体升降 = 座面高 - 0.78m；站立时用姿势自带 dy；跳跃另加 */
+const SIT_HIP_DROP = 0.78;
+function actorBodyDy(poseName, sitH, isSit, jump) {
+  const P0 = actorPoseDeg(poseName, null);
+  const sit = isSit || !!P0.sit;
+  const base = sit ? (Math.max(0, Math.min(1.6, +sitH || 0)) - SIT_HIP_DROP) : (+P0.dy || 0);
+  return base + Math.max(0, Math.min(3, +jump || 0)) * 0.22;
+}
+function actorHexRgb(hex) {
+  let h = String(hex || '#2e7cf6').replace('#', '');
+  if (h.length === 3) h = h.split('').map(c => c + c).join('');
+  const n = parseInt(h, 16);
+  if (!isFinite(n)) return [0.18, 0.49, 0.96];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
 /* ---------- 变换工具 ---------- */
 function rotXpt(pt, pivot, ang) {
   if (!ang) return pt;
@@ -32,9 +78,9 @@ function rotYpt(pt, pivot, ang) {
 }
 
 /* ---------- 几何图元（返回 {pts, n, shade} 多边形列表，中性演员局部坐标） ---------- */
-function boxPolys(cx, cy, cz, w, h, d, shade = 0.9) {
+function boxPolys(cx, cy, cz, w, h, d, shade = 0.9, tint = null, tintAmt = 0) {
   const x0 = cx - w / 2, x1 = cx + w / 2, y0 = cy - h / 2, y1 = cy + h / 2, z0 = cz - d / 2, z1 = cz + d / 2;
-  const q = (a, b, c2, d2, n) => ({ pts: [a, b, c2, d2], n, shade });
+  const q = (a, b, c2, d2, n) => ({ pts: [a, b, c2, d2], n, shade, tint, tintAmt });
   return [
     q([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1]),
     q([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1]),
@@ -45,40 +91,62 @@ function boxPolys(cx, cy, cz, w, h, d, shade = 0.9) {
   ];
 }
 /* 棱台（圆截面柱/锥台）：躯干、四肢 */
-function frustumPolys(cx, cy, cz, r1, r2, h, sides = 8, shade = 0.94) {
-  const polys = [], bot = [], top = [];
-  for (let i = 0; i < sides; i++) {
-    const a = (i / sides) * Math.PI * 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
-    bot.push([cx + ca * r1, cy, cz + sa * r1]);
-    top.push([cx + ca * r2, cy + h, cz + sa * r2]);
+function frustumPolys(cx, cy, cz, r1, r2, h, sides = 8, shade = 0.94, tint = null, tintAmt = 0) {
+  return loftPolys([
+    { y: cy, x: cx, z: cz, rx: r1, rz: r1 },
+    { y: cy + h, x: cx, z: cz, rx: r2, rz: r2 },
+  ], sides, shade, tint, tintAmt);
+}
+/* 多圈放样：rx=左右半宽，rz=前后半深；场景库的躯干/四肢都是这种 loft */
+function loftPolys(rings, sides = 10, shade = 0.94, tint = null, tintAmt = 0) {
+  const polys = [];
+  if (!rings || rings.length < 2) return polys;
+  const section = (r) => {
+    const out = [];
+    for (let i = 0; i < sides; i++) {
+      const a = (i / sides) * Math.PI * 2;
+      out.push([
+        (r.x || 0) + Math.cos(a) * (r.rx || 0.001),
+        r.y || 0,
+        (r.z || 0) + Math.sin(a) * (r.rz || 0.001),
+      ]);
+    }
+    return out;
+  };
+  const secs = rings.map(section);
+  for (let k = 0; k < secs.length - 1; k++) {
+    const bot = secs[k], top = secs[k + 1], r0 = rings[k], r1 = rings[k + 1];
+    if (Math.abs((r1.y || 0) - (r0.y || 0)) < 0.0005) continue;
+    for (let i = 0; i < sides; i++) {
+      const j = (i + 1) % sides;
+      const mx = (bot[i][0] + bot[j][0] + top[i][0] + top[j][0]) / 4 - ((r0.x || 0) + (r1.x || 0)) / 2;
+      const mz = (bot[i][2] + bot[j][2] + top[i][2] + top[j][2]) / 4 - ((r0.z || 0) + (r1.z || 0)) / 2;
+      const l = Math.hypot(mx, mz) || 1;
+      polys.push({ pts: [bot[i], bot[j], top[j], top[i]], n: [mx / l, 0, mz / l], shade, tint, tintAmt });
+    }
   }
-  for (let i = 0; i < sides; i++) {
-    const j = (i + 1) % sides;
-    const mx = (bot[i][0] + bot[j][0] + top[i][0] + top[j][0]) / 4 - cx;
-    const mz = (bot[i][2] + bot[j][2] + top[i][2] + top[j][2]) / 4 - cz;
-    const l = Math.hypot(mx, mz) || 1;
-    polys.push({ pts: [bot[i], bot[j], top[j], top[i]], n: [mx / l, 0, mz / l], shade });
-  }
-  polys.push({ pts: top.slice().reverse(), n: [0, 1, 0], shade: Math.min(1.04, shade + 0.06) });
-  polys.push({ pts: bot, n: [0, -1, 0], shade: shade - 0.12 });
+  polys.push({ pts: secs[secs.length - 1].slice().reverse(), n: [0, 1, 0], shade: Math.min(1.04, shade + 0.06), tint, tintAmt });
+  polys.push({ pts: secs[0], n: [0, -1, 0], shade: shade - 0.12, tint, tintAmt });
   return polys;
 }
-/* 低多边形球：头、手 */
-function spherePolys(cx, cy, cz, r, stacks = 4, sectors = 8, shade = 0.97) {
+/* 低多边形球：头、手。椭球半径 rx=左右、ry=上下、rz=前后 */
+function ellipsoidPolys(cx, cy, cz, rx, ry, rz, stacks = 5, sectors = 10, shade = 0.97, tint = null, tintAmt = 0) {
   const polys = [];
   const pt = (i, j) => {
     const th = (i / stacks) * Math.PI, ph = (j / sectors) * Math.PI * 2;
-    return [cx + r * Math.sin(th) * Math.cos(ph), cy + r * Math.cos(th), cz + r * Math.sin(th) * Math.sin(ph)];
+    return [cx + rx * Math.sin(th) * Math.cos(ph), cy + ry * Math.cos(th), cz + rz * Math.sin(th) * Math.sin(ph)];
   };
   for (let i = 0; i < stacks; i++) for (let j = 0; j < sectors; j++) {
     const j2 = (j + 1) % sectors;
     const a = pt(i, j), b = pt(i, j2), c2 = pt(i + 1, j2), d = pt(i + 1, j);
     let n = [(a[0] + b[0] + c2[0] + d[0]) / 4 - cx, (a[1] + b[1] + c2[1] + d[1]) / 4 - cy, (a[2] + b[2] + c2[2] + d[2]) / 4 - cz];
     const l = Math.hypot(n[0], n[1], n[2]) || 1;
-    polys.push({ pts: [a, b, c2, d], n: [n[0] / l, n[1] / l, n[2] / l], shade });
+    polys.push({ pts: [a, b, c2, d], n: [n[0] / l, n[1] / l, n[2] / l], shade, tint, tintAmt });
   }
   return polys;
+}
+function spherePolys(cx, cy, cz, r, stacks = 4, sectors = 8, shade = 0.97, tint = null, tintAmt = 0) {
+  return ellipsoidPolys(cx, cy, cz, r, r, r, stacks, sectors, shade, tint, tintAmt);
 }
 
 /* ---------- 人物运动轨迹：沿折线路径来回行走 ---------- */
@@ -201,10 +269,10 @@ function addFace(hx, hy, r) {
   return parts;
 }
 
-/* 坐姿姿势自带标准座面：buildActor 的 sit 分支骨盆中心在 0.50m。
-   人「坐在多高的面上」要按这个基准取差值，不能再把 sitH 整个加一遍。 */
+/* 坐姿姿势自带标准座面：旧版 buildLegacyActor 的 sit 分支骨盆中心在 0.50m。
+   新版场景库口径用 SIT_HIP_DROP=0.78；两者不要混用。 */
 const SIT_POSE_HIP = 0.50;
-function buildActor(pose) {
+function buildLegacyActor(pose) {
   const p = pose.phase, wk = pose.walk;
   const parts = [];
   const add = (polys, joints) => parts.push({ polys, joints: joints || [] });
@@ -264,6 +332,115 @@ function buildActor(pose) {
   return parts;
 }
 
+/* 按「场景库搭建人物」的规则建白模：
+ * 体型取 BODIES；姿势取 POSE_PRESETS；肤色/头发/鞋子从人物主色派生；
+ * 躯干和四肢是多圈 loft，头是椭球 + 独立头发 + 五官，关节球用同一组 pivot。 */
+function buildSceneActor(pose) {
+  const BPD = actorBodyOf(pose.build || pose.buildName);
+  const HS = BPD.H, RW = HS * BPD.W, RD = HS * BPD.D;
+  const RL = HS * BPD.L, HD = HS * BPD.HEAD;
+  const P = actorPoseDeg(pose.poseName || '站立', pose.joints);
+  const col = actorHexRgb(pose.color);
+  const skin = [0.99, 0.93, 0.87].map((v, i) => v * 0.72 + col[i] * 0.28);
+  const hair = col.map(v => v * 0.42), shoe = col.map(v => v * 0.7);
+  const parts = [];
+  const add = (polys, joints = [], yaw = 0) => parts.push({ polys, joints, yaw });
+  const degJ = v => -(isFinite(+v) ? +v : 0) * DEG;   // 场景库绕「前-上」面旋转 → 白模绕 X 轴取负
+  const leanJ = P.lean ? [{ pivot: [0, 0.84 * HS, 0], angle: degJ(P.lean) }] : [];
+  const lieJ = P.lie ? [{ pivot: [0, 0, 0], angle: Math.PI / 2 }] : [];
+  const withBase = j => lieJ.concat(leanJ, j || []);
+  const wk = Math.max(0, Math.min(1, +pose.walk || 0));
+  const ph = isFinite(+pose.phase) ? +pose.phase : 0;
+  const swingBase = (pose.poseName === '运动' ? 0.34 : 0.48) * wk;
+
+  /* 腿：髋球位置 → 锥筒大腿 → 膝球位置 → 锥筒小腿 → 鞋；与 3D 的 rings 数值一致 */
+  for (const s of [1, -1]) {
+    const hipDeg = (s > 0 ? (P.hipL || 0) : (P.hipR || 0)) + (s > 0 ? 1 : -1) * Math.sin(ph) * swingBase;
+    const kneeDeg = (s > 0 ? (P.kneeL || 0) : (P.kneeR || 0)) - Math.max(0, (s > 0 ? 1 : -1) * Math.sin(ph - 0.8)) * 0.30 * wk;
+    const hj = { pivot: [s * 0.112 * BPD.W * HS, 0.84 * HS, 0], angle: degJ(hipDeg) };
+    const kj = { pivot: [s * 0.098 * BPD.W * HS, 0.52 * HS, 0], angle: degJ(kneeDeg) };
+    const R = (y, front, side, zf) => ({ y: y * HS, x: s * zf * BPD.W * HS, z: 0, rx: side * RL, rz: front * RL });
+    const upper = [
+      R(0.915, 0.088, 0.086, 0.045), R(0.870, 0.086, 0.084, 0.078),
+      R(0.780, 0.078, 0.076, 0.096), R(0.640, 0.066, 0.064, 0.098),
+      R(0.505, 0.057, 0.056, 0.098),
+    ];
+    const lower = [
+      R(0.505, 0.057, 0.056, 0.098), R(0.400, 0.056, 0.055, 0.098),
+      R(0.250, 0.042, 0.042, 0.098), R(0.135, 0.033, 0.036, 0.098),
+      R(0.075, 0.040, 0.046, 0.098),
+    ];
+    add(loftPolys(upper, 10, 0.95, col, 0.56), withBase([hj]));
+    add(loftPolys(lower, 10, 0.96, col, 0.56), withBase([hj, kj]));
+    add(boxPolys(s * 0.098 * BPD.W * HS, 0.036 * HS, 0.045 * HS, 0.104 * HS, 0.072 * HS, 0.188 * HS, 0.92, shoe, 0.86), withBase([hj, kj]));
+  }
+
+  /* 躯干：腰围按体型系数收放，比旧版一根圆管更像搭出来的真人 */
+  const waistK = BPD.waist;
+  const trunk = [
+    { y: 0.795 * HS, rx: 0.126 * RW, rz: 0.100 * RD },
+    { y: 0.875 * HS, rx: 0.150 * RW, rz: 0.109 * RD },
+    { y: 0.965 * HS, rx: 0.129 * RW * waistK, rz: 0.096 * RD * waistK },
+    { y: 1.045 * HS, rx: 0.123 * RW * waistK, rz: 0.093 * RD * waistK },
+    { y: 1.135 * HS, rx: 0.146 * RW, rz: 0.101 * RD },
+    { y: 1.225 * HS, rx: 0.167 * RW, rz: 0.106 * RD },
+    { y: 1.300 * HS, rx: 0.176 * RW, rz: 0.097 * RD },
+    { y: 1.335 * HS, rx: 0.134 * RW, rz: 0.083 * RD },
+  ];
+  add(loftPolys(trunk, 14, 0.97, col, 0.52), withBase([]));
+
+  /* 肩 / 上臂 / 肘 / 前臂 / 手：同一组 pivot，场景库里拖过的关节度直接生效 */
+  for (const s of [1, -1]) {
+    const armBase = (s > 0 ? (P.shL || 0) : (P.shR || 0)) + (s > 0 ? -1 : 1) * Math.sin(ph) * swingBase * 0.7;
+    const elBase = (s > 0 ? (P.elL || 0) : (P.elR || 0));
+    const sj = { pivot: [s * 0.205 * BPD.W * HS, 1.32 * HS, 0], angle: degJ(armBase) };
+    const ej = { pivot: [s * 0.205 * BPD.W * HS, 1.10 * HS, 0], angle: degJ(elBase) };
+    const zW = 0.196 * BPD.W;
+    const R = (y, front, side, zf) => ({ y: y * HS, x: s * zf * HS, z: 0, rx: side * RL, rz: front * RL });
+    const arm = [
+      R(1.340, 0.052, 0.054, 0.070 * BPD.W), R(1.310, 0.070, 0.072, zW * 0.70),
+      R(1.270, 0.059, 0.059, zW * 0.93), R(1.200, 0.052, 0.052, zW),
+      R(1.105, 0.044, 0.044, zW), R(1.105, 0.044, 0.044, zW),
+      R(1.010, 0.042, 0.042, zW), R(0.920, 0.032, 0.032, zW),
+      R(0.878, 0.027, 0.034, zW), R(0.838, 0.026, 0.046, zW),
+      R(0.792, 0.023, 0.042, zW),
+    ];
+    add(loftPolys(arm.slice(0, 5), 10, 0.96, col, 0.56), withBase([sj]));
+    add(loftPolys(arm.slice(4), 10, 0.97, col, 0.56), withBase([sj, ej]));
+  }
+
+  /* 颈 / 头 / 头发：头相对身体可转 faceDir，缩放按 HEAD 而不是整体等比 */
+  const neck = [
+    { y: 1.255 * HS, rx: 0.052 * RL, rz: 0.052 * RL },
+    { y: 1.330 * HS, rx: 0.045 * RL, rz: 0.045 * RL },
+    { y: 1.395 * HS, rx: 0.041 * RL, rz: 0.041 * RL },
+    { y: 1.440 * HS, rx: 0.050 * RL, rz: 0.050 * RL },
+  ];
+  add(loftPolys(neck, 10, 0.98, skin, 0.48), withBase([]));
+  const headYaw = -(isFinite(+pose.faceDir) ? +pose.faceDir : 0) * DEG;
+  add(ellipsoidPolys(0, 1.523 * HS, 0, 0.092 * HD, 0.108 * HD, 0.090 * HD, 6, 12, 0.98, skin, 0.50), withBase([]), headYaw);
+  add(ellipsoidPolys(0, 1.585 * HS, -0.012 * HS, 0.098 * HD, 0.072 * HD, 0.096 * HD, 5, 12, 0.90, hair, 0.82), withBase([]), headYaw);
+  /* 五官：贴在头的正面 +z，左右用 x；以前只有一个深色块，特写像单眼怪 */
+  {
+    const fs = Math.min(1.8, Math.max(0.6, +pose.face || 1));
+    const fx = 0.083 * fs * HD, ez = 0.032 * fs * HD;
+    const eyeC = [0.13, 0.15, 0.17], browC = [0.34, 0.26, 0.24], mouthC = [0.60, 0.34, 0.34];
+    for (const s of [-1, 1]) {
+      add(boxPolys(s * ez, 1.543 * HS, fx, 0.022 * HD, 0.020 * HD, 0.012 * HD, 0.42, eyeC, 0.90), withBase([]), headYaw);
+      add(boxPolys(s * ez, 1.566 * HS, fx - 0.002 * HD, 0.034 * HD, 0.008 * HD, 0.012 * HD, 0.55, browC, 0.85), withBase([]), headYaw);
+    }
+    add(ellipsoidPolys(0, 1.522 * HS, fx + 0.004 * HD, 0.011 * HD, 0.016 * HD, 0.012 * HD, 3, 8, 0.99, [0.94, 0.86, 0.80], 0.45), withBase([]), headYaw);
+    add(boxPolys(0, 1.489 * HS, fx - 0.002 * HD, 0.038 * HD, 0.010 * HD, 0.010 * HD, 0.72, mouthC, 0.85), withBase([]), headYaw);
+  }
+  return parts;
+}
+
+/* 统一入口：导演台/场景库来的人走场景库建模；老舞台默认演员走兼容分支 */
+function buildActor(pose) {
+  if (pose && pose.sceneBody) return buildSceneActor(pose);
+  return buildLegacyActor(pose);
+}
+
 /* ---------- 场景布景（白模方块） ---------- */
 function buildScene(sceneKey) {
   const parts = [];
@@ -302,11 +479,11 @@ function subjectHeadY(opts) {
   const a = list.find(o => o && o.type === 'actor');
   if (!a) return 1.655;
   const sc = Math.min(3, Math.max(0.3, +a.scale || 1));
-  if (a.action === 'sit') {
-    const lift = Math.max(-0.25, Math.min(0.6, (+a.sitH || 0.45) - SIT_POSE_HIP));
-    return 1.30 * sc + lift;
-  }
-  return 1.655 * sc;
+  const build = a.build || a.buildName || '标准';
+  const H = actorBodyOf(build).H;
+  const poseName = a.poseName || ({ stand: '站立', walk: '走路', run: '运动', turn: '站立', sit: '坐下' }[a.action] || '站立');
+  const dy = actorBodyDy(poseName, a.sitH, a.action === 'sit' || poseName === '坐下', a.jump);
+  return 1.523 * H * sc + dy * H;
 }
 
 function lookAt(pos, target) {
@@ -756,15 +933,25 @@ class WhiteModelRenderer {
             yaw = pp.yaw * DEG;
             moving = true;
           }
+          const poseName = moving
+            ? (o.action === 'run' ? '运动' : '走路')
+            : (o.poseName || ({ stand: '站立', walk: '走路', run: '运动', turn: '站立', sit: '坐下' }[o.action] || '站立'));
+          const bodyH = actorBodyOf(o.build || o.buildName).H;
+          /* 场景库口径：坐下 = 座面高 − 0.78；站/走 = 姿势自带 dy。H 已进几何，抬升也要跟 H 走一次。 */
+          const bodyDy = actorBodyDy(poseName, o.sitH, o.action === 'sit' || poseName === '坐下', o.jump);
           return {
             x, z, yaw, scale: o.scale || 1,
-            /* 坐在家具上：buildActor 的坐姿本身骨盆就在 0.50m（＝标准座面），
-               以前这里直接 +sitH 等于把座面高度算了两遍 —— 人变成「站在沙发上」。
-               正确做法跟 3D 引擎同一个约定：只补「实际座面 − 姿势自带坐高」这一小截。 */
-            liftY: o.action === 'sit'
-              ? Math.max(-0.25, Math.min(0.6, (+o.sitH || 0.45) - SIT_POSE_HIP))
-              : Math.max(0, Math.min(1.6, +o.sitH || 0)),
-            pose: { phase: t * Math.PI * 6 * (o.action === 'run' ? 1.7 : 1) + i * 1.7, walk: moving ? (o.action === 'run' ? 0.95 : 0.55) : 0, sit: o.action === 'sit', joints: o.joints || null },
+            alpha: o.alpha == null ? 1 : Math.max(0.12, Math.min(1, +o.alpha)),
+            liftY: bodyDy * bodyH,
+            pose: {
+              sceneBody: true,
+              build: o.build || o.buildName || '标准', buildName: o.buildName || o.build || '标准',
+              color: o.color || '#2e7cf6', face: o.face == null ? 1 : o.face, faceDir: o.faceDir || 0,
+              poseName, jump: o.jump || 0,
+              phase: t * Math.PI * 6 * (o.action === 'run' ? 1.7 : 1) + i * 1.7,
+              walk: moving ? (o.action === 'run' ? 0.95 : 0.55) : 0,
+              sit: o.action === 'sit' || poseName === '坐下', joints: o.joints || null,
+            },
           };
         })
       : (builtScene ? [] : [{ x: actor.x, z: actor.z, yaw: actor.yaw, scale: 1, pose: { phase: actor.phase, walk: actor.walk, sit: actor.sit } }]);
@@ -777,7 +964,12 @@ class WhiteModelRenderer {
         x: cam.pos[0] + fw.x * 0.62 + fw.z * 0.34,
         z: cam.pos[2] + fw.z * 0.62 - fw.x * 0.34,
         yaw: cam.yaw + Math.PI, scale: 1.06,
-        pose: { phase: 0, walk: 0, sit: false },
+        liftY: 0,
+        pose: {
+          sceneBody: true, build: '标准', buildName: '标准', color: '#2e7cf6',
+          face: 1, faceDir: 0, poseName: '站立', jump: 0,
+          phase: 0, walk: 0, sit: false, joints: null,
+        },
         ots: true,
       });
     }
@@ -810,7 +1002,7 @@ class WhiteModelRenderer {
 
     /* ---- 收集多边形（场景 + 关节化演员） ---- */
     const polys = [];
-    const collectPart = (part, ax, ay, az, ayaw, ascale = 1, shadeMul = 1, isActor = false) => {
+    const collectPart = (part, ax, ay, az, ayaw, ascale = 1, shadeMul = 1, isActor = false, alpha = 1) => {
       for (const poly of part.polys) {
         const pts3 = [];
         let ok = true;
@@ -820,6 +1012,8 @@ class WhiteModelRenderer {
             const j = part.joints[i];
             w = rotXpt(w, [j.pivot[0] * ascale, j.pivot[1] * ascale, j.pivot[2] * ascale], j.angle);
           }
+          /* 头部相对身体的转头（faceDir）：在关节之后、人物朝向之前套用 */
+          if (part.yaw) w = rotYpt(w, [0, 0, 0], part.yaw);
           if (ayaw) w = rotYpt(w, [0, 0, 0], ayaw);
           w = [w[0] + ax, w[1] + ay, w[2] + az];
           pts3.push(w);
@@ -829,6 +1023,7 @@ class WhiteModelRenderer {
           const j = part.joints[i];
           n = rotXpt(n, [j.pivot[0] * ascale, j.pivot[1] * ascale, j.pivot[2] * ascale], j.angle);
         }
+        if (part.yaw) n = rotYpt(n, [0, 0, 0], part.yaw);
         if (ayaw) n = rotYpt(n, [0, 0, 0], ayaw);
         const pts2 = [];
         for (const w of pts3) {
@@ -846,7 +1041,9 @@ class WhiteModelRenderer {
         const dm = pts2.reduce((a, p2) => a + p2.d, 0) / pts2.length;
         let dmax = 0;
         for (const p2 of pts2) if (p2.d > dmax) dmax = p2.d;
-        polys.push({ pts: pts2, n, shade: poly.shade * shadeMul, d: dm, dmax, isActor, wc: [wcx / pts3.length, wcy / pts3.length, wcz / pts3.length] });
+        polys.push({ pts: pts2, n, shade: poly.shade * shadeMul, d: dm, dmax, isActor, alpha,
+          tint: poly.tint || null, tintAmt: poly.tintAmt || 0,
+          wc: [wcx / pts3.length, wcy / pts3.length, wcz / pts3.length] });
       }
     };
     for (const part of buildScene((opts.scene && opts.scene.base) || this.scene)) collectPart(part, 0, 0, 0, 0, 1);
@@ -855,7 +1052,7 @@ class WhiteModelRenderer {
        人贴着北墙/格窗站（坐）时整个融进背景，画面上根本看不出那里有人 ——
        实测第 9 镜「周砚初中近景」里主体完全消失，只剩一把空椅子。
        压暗一档就分得开了，也不影响白模「无材质、只读体积」的定位。 */
-    for (const ap of parts) for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 0.86, true);
+    for (const ap of parts) for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 0.86, true, ap.d.alpha == null ? 1 : ap.d.alpha);
 
     if (cam.roll) { ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(cam.roll); ctx.translate(-W / 2, -H / 2); }
 
@@ -970,24 +1167,39 @@ class WhiteModelRenderer {
       const v = this._shadeLo + (this._shadeHi - this._shadeLo) * litAdj * (poly.shade || 0.9);
       const fogD = poly.wseg && wallFog.has(poly.wg) ? wallFog.get(poly.wg) : poly.d;
       const fog = clamp(1 - fogD / 30, 0.25, 1);
-      const c = mixColor(th.fog, v, fog);
-      ctx.fillStyle = c;
+      if (poly.tint && poly.tintAmt > 0) {
+        /* 场景库人物的主色/肤色/头发/鞋子：保底亮度避免深色角色在白模里变成黑影 */
+        const amt = clamp(poly.tintAmt, 0, 1);
+        const rgb = [
+          clamp(lerp(v * 0.94, poly.tint[0] * 255, amt), 72, 250),
+          clamp(lerp(v * 0.97, poly.tint[1] * 255, amt), 72, 250),
+          clamp(lerp(Math.min(255, v * 1.08), poly.tint[2] * 255, amt), 72, 250),
+        ];
+        ctx.fillStyle = mixColor3(th.fog, rgb, fog);
+      } else {
+        ctx.fillStyle = mixColor(th.fog, v, fog);
+      }
+      const pa = poly.alpha == null ? 1 : poly.alpha;
+      const useAlpha = pa < 0.999;
+      if (useAlpha) ctx.globalAlpha = pa;
       ctx.beginPath();
       ctx.moveTo(poly.pts[0].x, poly.pts[0].y);
       for (let i = 1; i < poly.pts.length; i++) ctx.lineTo(poly.pts[i].x, poly.pts[i].y);
       ctx.closePath(); ctx.fill();
       if (poly.isActor) {
-        /* 人物描边：白模里人和墙是同一个白，坐姿/贴墙站的主体整块融进背景，
-           画面上完全看不出那里有个人（实测第 9 镜主体直接"消失"）。
-           深一点的描边把轮廓勾出来，白模才读得出「这是一个人」。 */
-        ctx.strokeStyle = isLight ? 'rgba(96,110,140,0.55)' : 'rgba(20,26,40,0.65)';
-        ctx.lineWidth = 1.15;
-        ctx.stroke();
-        ctx.lineWidth = 1;
+        /* 场景库人物已经按部位分色，不能再逐面描边 —— 一描就变成「网格线人」，
+           把头发/脸/躯干/四肢的建模感全盖掉。只有旧的纯白兼容演员还保留淡描边。 */
+        if (!(poly.tint && poly.tintAmt > 0)) {
+          ctx.strokeStyle = isLight ? 'rgba(96,110,140,0.42)' : 'rgba(20,26,40,0.55)';
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.lineWidth = 1;
+        }
       } else if (poly.d < 14 && !poly.wseg) { // 近处描边（墙段不描，免得出现竖缝）
         ctx.strokeStyle = 'rgba(255,255,255,0.10)';
         ctx.stroke();
       }
+      if (useAlpha) ctx.globalAlpha = 1;
     }
 
     if (cam.roll) ctx.restore();
@@ -1034,6 +1246,10 @@ function mixColor(fogHex, v, mix) {
   // 高光带一点冷蓝（摄影棚白光质感）
   const rr = Math.round(lerp(r, v * 0.94, mix)), gg = Math.round(lerp(g, v * 0.97, mix)), bb = Math.round(lerp(b, Math.min(255, v * 1.08), mix));
   return `rgb(${rr},${gg},${bb})`;
+}
+function mixColor3(fogHex, rgb, mix) {
+  const r = parseInt(fogHex.slice(1, 3), 16), g = parseInt(fogHex.slice(3, 5), 16), b = parseInt(fogHex.slice(5, 7), 16);
+  return `rgb(${Math.round(lerp(r, rgb[0], mix))},${Math.round(lerp(g, rgb[1], mix))},${Math.round(lerp(b, rgb[2], mix))})`;
 }
 
 /* ============================================================

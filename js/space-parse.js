@@ -67,6 +67,14 @@ const ROOM_KINDS = [
 
 /* 人物占位：默认一个标准成年人的占地 */
 const P_FP = 0.62;
+/* 场景库体型预设：解析时先把「小孩/胖/瘦」写进人物，白模和 3D 才能共用一套身材 */
+function bodyBuildOf(text) {
+  const t = String(text || '');
+  if (/小孩|幼童|少年|童儿|孩童/.test(t)) return '小孩';
+  if (/魁梧|壮汉|肥胖|胖大|敦实|膀大腰圆/.test(t)) return '胖';
+  if (/清瘦|消瘦|瘦削|瘦弱|纤细|身形偏瘦/.test(t)) return '瘦';
+  return '标准';
+}
 
 /* ---------------- 二、小工具 ---------------- */
 const clamp = (v, a, b) => Math.min(b, Math.max(a, isFinite(+v) ? +v : a));
@@ -376,7 +384,12 @@ function resolveAnchor(who, text, set, ctx) {
   const C = propCenter;
   const table = set.table;
   const room = set.room;
-  const out = { name: who.name, pose: '站立', rot: 90, x: room.x + room.w / 2, y: room.y + room.d * 0.6, on: '', viaDoor: false, note: '' };
+  const build = who.build || bodyBuildOf(t);
+  const out = {
+    name: who.name, pose: '站立', rot: 90, x: room.x + room.w / 2, y: room.y + room.d * 0.6,
+    on: '', viaDoor: false, note: '',
+    build, buildName: build, face: 1, faceDir: 0,
+  };
 
   /* ---- ① 主位椅 / 主位 ---- */
   if (set.heroChair && /坐主位|主位|上首|首座|坐高背椅|高背椅/.test(t) && POSE_SIT.test(t)) {
@@ -577,7 +590,8 @@ export function parseSpace(core = {}, opts = {}) {
   /* 兜底：一个都没解析出来，也至少把「第一个提到的人」放在桌边 */
   if (!persons.length) {
     const c = propCenter(set.table);
-    persons.push({ name: '人物', pose: '站立', rot: 90, x: c.x - 1.4, y: c.y + 1.2, on: '桌沿前' });
+    const build = bodyBuildOf(text);
+    persons.push({ name: '人物', pose: '站立', rot: 90, x: c.x - 1.4, y: c.y + 1.2, on: '桌沿前', build, buildName: build, face: 1, faceDir: 0 });
   }
 
   separatePersons(persons, set.props, room);
