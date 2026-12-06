@@ -112,14 +112,25 @@ export function mnToShotScene(st) {
   const objects = [];
   const push = (o) => { if (o && isFinite(o.x) && isFinite(o.z)) objects.push(o); };
 
-  (sc.rooms || []).forEach(r => {
-    const h = Math.max(1.5, Math.min(2.4, +r.h || 4));
-    const w = Math.max(0.5, +r.w || 1), d = Math.max(0.5, +r.d || 1);
-    push({ type: 'prop', shape: 'wall', x: r.x + w / 2, z: r.y, rot: 0, w, h });
-    push({ type: 'prop', shape: 'wall', x: r.x + w / 2, z: r.y + d, rot: 0, w, h });
-    push({ type: 'prop', shape: 'wall', x: r.x, z: r.y + d / 2, rot: -90, w: d, h });
-    push({ type: 'prop', shape: 'wall', x: r.x + w, z: r.y + d / 2, rot: -90, w: d, h });
-  });
+  /* 墙：显式墙定义（sc.walls，带门洞）优先。
+     ⚠ 以前不管有没有 sc.walls，都先按 rooms 砌满四面实心墙，
+     于是「北/西/东三面 + 门洞」之上又盖了一层四面墙：
+     ① 门洞被实心墙堵死，柳寒从门口进来那镜看到的是墙；
+     ② 机位那一侧（南墙）也被砌上，机位退到房间外就被自己的南墙挡死
+        —— 实测第 1 镜画面右半幅全是空的、左半幅被墙切掉。
+     现在：有显式墙就只砌显式墙；没有（老数据 / 手搭的房间）才按 rooms 补四面。 */
+  const wallLen = w => Math.hypot((w.x2 || 0) - (w.x1 || 0), (w.y2 || 0) - (w.y1 || 0));
+  const hasExplicitWalls = (sc.walls || []).some(w => wallLen(w) >= 0.05);
+  if (!hasExplicitWalls) {
+    (sc.rooms || []).forEach(r => {
+      const h = Math.max(1.5, Math.min(2.4, +r.h || 4));
+      const w = Math.max(0.5, +r.w || 1), d = Math.max(0.5, +r.d || 1);
+      push({ type: 'prop', shape: 'wall', x: r.x + w / 2, z: r.y, rot: 0, w, h });
+      push({ type: 'prop', shape: 'wall', x: r.x + w / 2, z: r.y + d, rot: 0, w, h });
+      push({ type: 'prop', shape: 'wall', x: r.x, z: r.y + d / 2, rot: -90, w: d, h });
+      push({ type: 'prop', shape: 'wall', x: r.x + w, z: r.y + d / 2, rot: -90, w: d, h });
+    });
+  }
   (sc.walls || []).forEach(w => {
     const L = Math.hypot((w.x2 || 0) - (w.x1 || 0), (w.y2 || 0) - (w.y1 || 0));
     if (L < 0.05) return;
@@ -162,8 +173,12 @@ export function mnToShotScene(st) {
       type: 'actor', id: pe.id, name: pe.name || '', x: +pe.x || 0, z: +pe.y || 0,
       rot: ((90 - (+pe.rot || 0)) % 360 + 360) % 360, scale: Math.max(0.3, Math.min(3, +pe.scale || 1)) * (((window.MN3D && window.MN3D.BODIES && window.MN3D.BODIES[pe.build || '标准']) || { H: 1 }).H),
       action: hasPath ? 'walk' : (A2P[pe.pose] || 'stand'),
-      /* 坐在家具上：把坐面高度带给白模，预演里人才不会陷进椅子 */
-      sitH: pe.sitOn ? Math.max(0, Math.min(1.6, +pe.sitH || 0)) : 0,
+      /* 坐在家具上：把坐面高度带给白模，预演里人才不会陷进椅子。
+         ⚠ 以前写成 `pe.sitOn ? 取值 : 0`，而 space-parse 给的 sitOn 一直是 null
+         （它只记了 `on: '主位高背椅'` 这个名字），于是坐姿高度被无条件丢掉 ——
+         坐着的人在白模里按「站在地面」画，画面上就是一个空椅子旁边站着个人。
+         现在只看 sitH 本身有没有值。 */
+      sitH: Math.max(0, Math.min(1.6, +pe.sitH || 0)),
       color: pe.color || '#2e7cf6', name: pe.name || '',
       /* 逐关节角度带给白模预演，不然导演台里摆好的动作一进预演就打回原形 */
       ...(pe.joints && Object.keys(pe.joints).length ? { joints: Object.assign({}, pe.joints) } : {}),
@@ -203,7 +218,11 @@ export function mnToShotScene(st) {
      白模自由机位 = eye(az, dist, h) 绕原点 → az = 90° - θ、dist = r·sinφ、h = ty + r·cosφ。 */
   const dirShots = (st.directorShots || []).filter(s => s && s.cam);
   const dc = dirShots.length ? dirShots[dirShots.length - 1].cam : null;
-  const fov = Math.min(90, Math.max(25, +((st.camera || {}).fov) || 55));
+  /* 视野：优先用机位自己带的（= 这一镜的景别视野），没有才退回场景默认。
+     ⚠ 以前一律用 st.camera.fov（默认 30/55），把景别算好的 fov 丢了：
+       中景本该 27°，实际按 30~55 拍，人缩成一小条、四周全是空场。 */
+  const fovScene = Math.min(90, Math.max(25, +((st.camera || {}).fov) || 55));
+  const fov = (dc && isFinite(+dc.fov) && +dc.fov >= 10) ? Math.min(90, +dc.fov) : fovScene;
   const cam = dc && isFinite(dc.theta) && isFinite(dc.r)
     ? {
         az: (((90 - (dc.theta * 180) / Math.PI) % 360) + 360) % 360,

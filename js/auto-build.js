@@ -29,11 +29,14 @@ const cl = (v, a, b) => Math.min(b, Math.max(a, isFinite(+v) ? +v : a));
    两个人并排时下面还会按画幅把 dist 再拉远一点（fitDist），保证两人都进画。 */
 export const SIZE_CAM = {
   ELS: { dist: 8.5, h: 3.00, fov: 40, aim: 1.00, cover: 6.0 },
-  LS:  { dist: 4.8, h: 2.10, fov: 35, aim: 0.95, cover: 3.0 },
-  MS:  { dist: 2.5, h: 1.50, fov: 27, aim: 1.15, cover: 1.25 },
-  MCU: { dist: 1.8, h: 1.50, fov: 27, aim: 1.32, cover: 0.9 },
-  CU:  { dist: 1.1, h: 1.55, fov: 27, aim: 1.52, cover: 0.55 },
-  ECU: { dist: 0.7, h: 1.60, fov: 27, aim: 1.58, cover: 0.34 },
+  LS:  { dist: 4.8, h: 2.10, fov: 35, aim: 0.98, cover: 3.0 },
+  /* ⚠ dist 是「这个景别要退多远」。以前 MS 2.5 / MCU 1.8 / CU 1.1 配 27° 视野，
+     竖向只覆盖 0.86m（MCU），人偶头顶直接顶到画面上沿、一点余量都不留。
+     按「cover 装得下 + 上下各留一成」重算，并把瞄准高度抬一点（看胸口而不是看腰）。 */
+  MS:  { dist: 2.80, h: 1.50, fov: 27, aim: 1.18, cover: 1.25 },
+  MCU: { dist: 2.05, h: 1.50, fov: 27, aim: 1.36, cover: 0.9 },
+  CU:  { dist: 1.28, h: 1.55, fov: 27, aim: 1.55, cover: 0.55 },
+  ECU: { dist: 0.80, h: 1.60, fov: 27, aim: 1.60, cover: 0.34 },
 };
 export const SIZE_FALLBACK = SIZE_CAM.MS;
 /* 画幅 → 宽高比（决定同样的竖向视野能装下多宽的东西） */
@@ -298,13 +301,16 @@ export function camFromEye(eye, tgt) {
   };
 }
 /** 轨道相机 → 白模机位（builder.mnToShotScene 那套互逆公式） */
-export function camToAz(c) {
+export function camToAz(c, fov) {
   const th = (c.theta || 0) / DEG;
   return {
     az: ((90 - th) % 360 + 360) % 360,
     dist: Math.max(1.0, Math.abs(c.r * Math.sin(c.phi || 1))),
     h: Math.max(0.25, c.ty + c.r * Math.cos(c.phi || 1)),
-    fov: 45,
+    /* ⚠ 这里以前写死 45，把 SIZE_CAM 按景别定好的视野（中景 27°）全丢了：
+       白模拿 45° 拍中景，等于把镜头换成广角，人缩成一小条、四周全是空场。
+       现在由调用方把景别视野传进来，没传才退回 45。 */
+    fov: (isFinite(+fov) && +fov > 0) ? +fov : 45,
     /* 保留导演台算好的目标点（含按景别定的看向高度），别让白模机位只剩高度 */
     tx: c.tx || 0, ty: c.ty || 0, tz: c.tz || 0,
   };

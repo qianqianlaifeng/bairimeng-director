@@ -19,7 +19,7 @@
  * ============================================================ */
 import { callAI, sizeByKey, moveByKey, angleByKey } from './breakdown.js';
 import { mnToShotScene } from './builder.js';
-import { planShot, planProject, SIZE_CAM, camFromEye, camToAz } from './auto-build.js';
+import { planShot, planProject, SIZE_CAM, ASPECT, camFromEye, camToAz } from './auto-build.js';
 import { parseSpace, castFromText, propCenter } from './space-parse.js';
 
 /* ---------------- 一、去噪（保留全局设定，但不再污染每一镜） ---------------- */
@@ -313,6 +313,18 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
   const subj = pickSubject(persons, shot);
   const tx = subj ? subj.x : room.x + room.w / 2;
   const tz = subj ? subj.y : room.y + room.d * 0.45;
+  /* ★ 过肩镜（「过姜扬肩中景」）：以前只当注释写了一句「先按双人处理」，
+     实际机位还是从房间中心正对着主体退 —— 那个「肩」离机位十万八千里，
+     画面上压根没有前景肩头，等于白写「过肩」。
+     现在真做：机位挪到 X 的斜后方，X 就落在镜头与主体之间，肩头自然进画面前景。 */
+  let overShoulder = null;
+  {
+    const osM = /过\s*([\u4e00-\u9fa5]{2,4})\s*肩/.exec(String((shot && shot.desc) || ''));
+    if (osM) {
+      const who = persons.find(p => p && p.name === osM[1]);
+      if (who) overShoulder = who;
+    }
+  }
   /* 坐下的人视点要降下去（齐眼高度 - 坐姿落差），否则中景会拍到头顶。
      ⚠ 只降「看向高度」和「机位高度」的各一半：坐姿人物眼高 ≈ 1.15m，
      以前拿 cam.h（1.5）直接减 0.42 会掉到 0.64m，等于蹲在地上仰拍桌底。 */
@@ -324,6 +336,14 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
   const baseH = sz.h;
   const baseAim = sz.aim + (seatShift ? seatShift * 0.55 : 0);
   const move = (moveByKey[shot && shot.cameraMove] || {}).key || 'static';
+  /* 多人同框（「四人同框」「双人中景」「众人」「全场」）：中景 2.5m 的视野只有约 2.1m 宽，
+     而四个人的站位能横跨 3m 以上 —— 不自动退远就永远只拍得到其中两三个，
+     剩下的人在画外，用户看到的是一张「人挤在左边、右边一大片空墙」的废图。 */
+  const groupShot = /四人同框|四人|双人|两人|二人|众人|全员|全场|大家|群像|同框/.test(
+    String((shot && shot.angleNote) || '') + ' ' + String((shot && shot.desc) || '')
+  ) || (shot && (shot.shotSize === 'LS' || shot.shotSize === 'ELS'));
+  const aspectRatio = ASPECT[aspect] || 16 / 9;
+  const liveP = (persons || []).filter(p => p && !p.hidden);
   const toCam = (distMul, dx, hAdd) => {
     /* ⚠ 机位退出的方向不能用「主体 → 默认机位」直线：默认机位在房间近端（机位侧）没错，
        但主体如果正好站在近端（柳寒就在门边桌沿），这条线几乎是朝房间外退的 →
@@ -333,15 +353,116 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
     let vx = cx - tx, vy = cz - tz;
     if (Math.hypot(vx, vy) < 0.05) { vx = 0; vy = 1; }       // 主角就在房间正中 → 默认从近端拍
     const L = Math.hypot(vx, vy) || 1; vx /= L; vy /= L;
-    const d = dist0 * (distMul || 1);
+    /* 过肩：退的方向改成「主体 → X」的延长线 ——
+       机位站到 X 那一侧，X 就卡在镜头和主体之间，肩头/后脑落在画面下沿做前景。
+       ⚠ 方向不能取反：写成「X → 主体」会把机位放到 X 的另一侧，
+       X 反而跑到主体背后去，画面上是一个大后背糊住整幅。 */
+    if (overShoulder) {
+      const sx = overShoulder.x - tx, sy = overShoulder.y - tz;
+      const sl = Math.hypot(sx, sy);
+      if (sl > 0.15) { vx = sx / sl; vy = sy / sl; }
+    }
+    let d = dist0 * (distMul || 1);
+    /* 过肩要把 X 也包进来：机位到主体的距离必须比「机位到 X」更远，
+       否则 X 会跑到镜头背后，前景又没了。 */
+    if (overShoulder) {
+      const toX = Math.hypot(overShoulder.x - tx, overShoulder.y - tz);
+      /* 机位到 X 至少留 1.35m：留 0.55m 时 X 是个贴脸的大后背，糊掉整幅画面 */
+      d = Math.max(d, toX + 1.35);
+    }
+    let fovNow = sz.fov;
+    /* ★ 自动构图贴合：按真实站位反推「要退到多远才装得下」 */
+    if (groupShot && liveP.length > 1) {
+      const fitD = needDist(liveP, tx, tz, vx, vy, fovNow, aspectRatio);
+      if (fitD > d) d = fitD;
+    }
     let ex = tx + vx * d, ey = tz + vy * d;
+    /* 过肩必须偏轴：正对着 X 的后背退，X 会正好盖住主体，画面变「一个后背」。
+       侧移量按「固定米数」算（0.45m），不能按 d 的比例 ——
+       X 离机位比主体近得多，同样的比例侧移在他那儿会被放大成整个画面外。 */
+    if (overShoulder && !dx) dx = -0.11 / Math.max(0.5, d);
     if (dx) { ex += -vy * dx * d; ey += vx * dx * d; }
     const ang = pickBy(ANGLE_WORDS, String((shot && shot.angleNote) || '') + ' ' + (shot && shot.angle || ''), shot && shot.angle || 'eye');
     let h = baseH + (hAdd || 0);
     if (ang === 'low') h = Math.min(h, 1.02);
     if (ang === 'high') h = Math.max(h, 2.35);
     if (ang === 'bird') h = 3.6;
-    return { eye: [ex, h, ey], tgt: [tx, baseAim, tz] };
+    /* ★ 两道保险，缺一个画面就不能看：
+       ① 眼位必须落在房间内 —— 以前柳寒站在门边桌沿（房间近端），
+          「从房间中心反方向退 2.5m」直接退到南墙外面，
+          画面上就是「右半幅一片空场 + 左半幅被自己那面墙切掉」。
+       ② 视线不能被道具挡 —— 白模里每件道具都是实心体，
+          挡在镜头前的哪怕是盏灯笼，也会占掉半个画面。 */
+    const pad = 0.45;
+    const clampX = v => Math.min(Math.max(v, room.x + pad), room.x + room.w - pad);
+    const clampZ = v => Math.min(Math.max(v, room.y + pad), room.y + room.d - pad);
+    let px = clampX(ex), pz = clampZ(ey);
+    /* 房间装不下那么远 → 换成广角（宁可透视夸张，也不能把人切在画外） */
+    if (groupShot && liveP.length > 1) {
+      const gotD = Math.hypot(tx - px, tz - pz);
+      if (gotD < d - 0.02) {
+        const needFov = fovForDist(liveP, tx, tz, px, pz, aspectRatio);
+        fovNow = Math.min(62, Math.max(fovNow, needFov));
+      }
+    }
+    /* 视线（水平面）单位向量：眼位 → 主体 */
+    const segL = Math.hypot(tx - px, tz - pz);
+    const ux = segL > 0.01 ? (tx - px) / segL : 0;
+    const uz = segL > 0.01 ? (tz - pz) / segL : 1;
+    /* 挡路判定：道具包围圆压到视线附近，且落在「离镜头 0.35m 到主体前 0.35m」之间 */
+    const blocker = (ax, az) => {
+      let worst = null;
+      for (const p of props) {
+        if (p.hidden) continue;
+        const c = propCenter(p);
+        const r = Math.max(0.18, Math.hypot(+p.w || 0.6, +p.d || 0.6) / 2) + 0.22;
+        const vx2 = c.x - ax, vz2 = c.y - az;
+        const along = vx2 * ux + vz2 * uz;
+        if (along < 0.3 || along > segL - 0.3) continue;
+        const lat = Math.abs(vx2 * -uz + vz2 * ux);
+        if (lat > r) continue;
+        /* 灯 / 门 / 窗这类贴墙件本来就该在画面边上，只有正对镜头时才处理 */
+        const tall = (+p.h || 0.9) >= h - 0.12;
+        if (!tall && lat > r * 0.8) continue;
+        const score = (1 - lat / r) + (1 - along / Math.max(segL, 0.01));
+        if (!worst || score > worst.score) worst = { score, p, lat, along, r };
+      }
+      return worst;
+    };
+    let blk = blocker(px, pz);
+    if (blk) {
+      /* 先侧移绕开（左右各试，取挡得最轻的一侧），实在绕不开再把机位抬到物件之上 */
+      const step = Math.max(0.45, blk.r + 0.12);
+      const cand = [
+        { x: clampX(px - uz * step), z: clampZ(pz + ux * step) },
+        { x: clampX(px + uz * step), z: clampZ(pz - ux * step) },
+      ];
+      let best = null;
+      for (const c of cand) {
+        const b = blocker(c.x, c.z);
+        const sc = b ? b.score : -1;
+        if (!best || sc < best.sc) best = { sc, x: c.x, z: c.z };
+      }
+      if (best && best.sc < blk.score) { px = best.x; pz = best.z; }
+      else if (blk.p) h = Math.max(h, Math.min(2.6, (+blk.p.h || 0.9) + 0.4));
+    }
+    /* 隔桌拍摄：主体坐在桌子另一侧时，机位只能架到桌面上方（真人拍摄也是这么干的），
+       但 1.5m 的机位贴着桌沿，桌面会把人的下半身整片切掉、只剩一个头。
+       这种时候自动抬高一档，让桌沿落到画面下沿之外。 */
+    {
+      let overTable = false;
+      for (const p of props) {
+        if (p.hidden) continue;
+        if ((+p.h || 0) > 1.1) continue;                 // 只认矮的桌面类
+        const w = Math.abs(+p.w || 0.6), d = Math.abs(+p.d || 0.6);
+        if (w * d < 1.2) continue;                       // 只认大件
+        const c = propCenter(p);
+        const r = Math.max(w, d) / 2 + 0.15;
+        if (Math.hypot(px - c.x, pz - c.y) < r) { overTable = true; break; }
+      }
+      if (overTable) h = Math.max(h, baseH + 0.30);
+    }
+    return { eye: [px, h, pz], tgt: [tx, baseAim, tz], fov: fovNow };
   };
   const PTS = {
     slowPush: [toCam(1.8), toCam(1)], slowPull: [toCam(1), toCam(1.9)],
@@ -351,9 +472,12 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
   };
   const pts = PTS[move] || [toCam(1)];
   const cams = pts.map(p => camFromEye(p.eye, p.tgt));
-  /* whiteCam 要的是「白模机位」字段（az/dist/h/fov/tx/ty/tz），不是轨道相机 —— 换算错了预演会看不见人 */
-  const whiteCam = camToAz(cams[0]);
-  whiteCam.fov = 30;
+  /* 每帧自己的视野：房间退不开时会自动换广角，不能一律用 sz.fov */
+  const fovs = pts.map(p => (isFinite(+p.fov) && +p.fov > 0) ? +p.fov : sz.fov);
+  /* whiteCam 要的是「白模机位」字段（az/dist/h/fov/tx/ty/tz），不是轨道相机 —— 换算错了预演会看不见人。
+     fov 必须把这一镜的景别视野带过去（中景 27°、特写 27°、远景 35°），
+     否则白模一律按 45° 广角拍，人就缩成画面里一小条。 */
+  const whiteCam = camToAz(cams[0], fovs[0]);
   /* ★ 关键：把导演台算好的机位做成白模能吃的 camPath。
      白模的「固定机位 / 推 / 拉 / 摇」全是绕世界原点的固定预设，根本不看 scene.cam ——
      搭好的景一进预演就变成「对着原点拍一张」，人物站房间另一侧就整幅出画，
@@ -362,12 +486,19 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
        · 运镜固定 → 2 个相同关键帧（等价定点，但机位是真的）
        · 有运镜   → 起幅 / 落幅 两个关键帧，由白模在 free 分支里插值
      —— 以前的写法只在「起幅≠落幅」时才给 camPath，于是 11 个定点镜头全退回原点预设。 */
-  const camPath = (cams.length >= 2 ? cams : [cams[0], cams[0]]).map((c, i, arr) => {
-    const z = camToAz(c);
-    return { t: arr.length > 1 ? i / (arr.length - 1) : 1, az: z.az, dist: z.dist, h: z.h, fov: z.fov || 30, ty: z.ty };
+  const srcIdx = cams.length >= 2 ? [0, 1] : [0, 0];
+  const camPath = srcIdx.map((ci, i, arr) => {
+    const z = camToAz(cams[ci], fovs[ci]);
+    return {
+      t: arr.length > 1 ? i / (arr.length - 1) : 1,
+      az: z.az, dist: z.dist, h: z.h, fov: z.fov || fovs[ci] || 30, ty: z.ty,
+    };
   });
   whiteCam.camPath = camPath;
-  whiteCam.az = camPath[0].az; whiteCam.dist = camPath[0].dist; whiteCam.h = camPath[0].h;
+  /* cam 与 camPath 必须是同一套数：白模有 camPath 就按 camPath 插值，
+     两边不一致时「固定机位」看到的其实是 camPath 那套，cam 里的 fov/h 形同虚设。 */
+  whiteCam.az = camPath[0].az; whiteCam.dist = camPath[0].dist;
+  whiteCam.h = camPath[0].h; whiteCam.fov = camPath[0].fov;
   /* eye 只用来给界面显示机位落点，别交给渲染器 */
   const eyeOf = p => ({ x: +p[0].toFixed(2), y: +p[1].toFixed(2), z: +p[2].toFixed(2) });
   const camDbg = cams.map((c, i) => ({ name: cams.length > 1 ? (i ? '落幅' : '起幅') : '机位', cam: c, eye: eyeOf(pts[i].eye), tgt: pts[i].tgt }));
@@ -382,7 +513,12 @@ export function buildSceneFromPlan(space, shot, opts = {}) {
     view: { mode: '3d', material: 'original', zoom: 1, x: 0, y: 0, grid: true, floorColor: true },
     sun: { on: true, dir: 300, alt: 20 },
     camera: { size: aspect, frame: false, cutaway: true, ceil: true, fov: 30 },
-    directorShots: cams.map((c, i) => ({ name: (cams.length > 1 ? (i ? '落幅' : '起幅') : '机位'), cam: c })),
+    /* cam 里带上这一镜的景别视野：mnToShotScene 会照它写进白模 cam，
+       不带的话白模一律按默认 30/55 拍，景别就白拆了 */
+    directorShots: cams.map((c, i) => ({
+      name: (cams.length > 1 ? (i ? '落幅' : '起幅') : '机位'),
+      cam: Object.assign({}, c, { fov: sz.fov }),
+    })),
     project: null, cuttingDesk: null, cameraPath: null, editorPreferences: {},
     autoBuild: { people: persons.map(p => p.name), move, space: 'parsed', subject: subjName },
     spaceInfo: { room: space.hint || '', table: space.table ? space.table.name : '', door: (space.doors && space.doors[0]) ? space.doors[0].side : null },
@@ -428,6 +564,42 @@ function pickSubject(persons, shot) {
   return one;
 }
 function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+/* ---------------- 自动构图贴合 ----------------
+   给定「一群人 + 主体点 + 机位方向 + 竖向视野 + 画幅」，反推要退多远才装得下。
+   相机在「主体沿 v 方向 d 米」处；人 p 相对主体的偏移分解成
+   沿视线 along（正=更靠近相机）与横向 lat，
+   在相机到该人的距离 (d - along) 处，横向半宽 = (d-along)·tanH，要求 lat ≤ 它。
+   →  d ≥ lat/tanH + along
+   竖向同理（含人身高 1.75m 的顶边）。留 12% 余量，宁松不紧。 */
+function needDist(list, tx, tz, vx, vy, fovV, aspect) {
+  const tanV = Math.tan(Math.max(6, fovV) * Math.PI / 360);
+  const tanH = tanV * (aspect || 16 / 9);
+  let need = 0;
+  for (const p of list) {
+    const rx = (+p.x || 0) - tx, rz = (+p.y || 0) - tz;
+    const along = rx * vx + rz * vy;
+    const lat = Math.abs(rx * -vy + rz * vx);
+    need = Math.max(need, lat / tanH + along);
+    /* 竖向：人顶到 1.75m（坐着的人矮，按 1.25m 算），底部到地面 */
+    const top = (+p.__seat) ? 1.25 : 1.78;
+    need = Math.max(need, (top - 1.15) / tanV + along);
+  }
+  return need * 1.12;
+}
+/** 房间退不开时，反推「要多广的视野才装得下」 */
+function fovForDist(list, tx, tz, ex, ez, aspect) {
+  const d = Math.max(0.6, Math.hypot(ex - tx, ez - tz));
+  let tanNeed = 0;
+  for (const p of list) {
+    const rx = (+p.x || 0) - tx, rz = (+p.y || 0) - tz;
+    const along = Math.hypot(rx, rz);            // 最坏情况：横向全占
+    const lat = Math.abs(rx * -0 + rz * 1);      // 保守估计
+    tanNeed = Math.max(tanNeed, (along + lat) / d);
+  }
+  const tanV = tanNeed / (aspect || 16 / 9);
+  return Math.min(75, Math.max(20, 2 * Math.atan(Math.max(0.18, tanV)) * 180 / Math.PI));
+}
 function centerOf(list) {
   const x = list.reduce((a, p) => a + (+p.x || 0), 0) / list.length;
   const y = list.reduce((a, p) => a + (+p.y || 0), 0) / list.length;

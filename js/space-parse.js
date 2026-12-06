@@ -260,8 +260,15 @@ function buildSet(kind, text, opts = {}) {
   /* 主位高背椅：贴「北墙」正对镜头（剧本原话：高背椅贴北墙正对镜头） */
   let heroChair = null;
   if (/高背椅|主位椅|主位|上首|太师椅|首座/.test(text)) {
-    heroChair = addProp({ furn: 'highChair', name: '主位高背椅', w: 0.66, d: 0.66, h: 1.42 },
-      tableCX, room.y + 0.85, 90, { __hero: true, __seatH: 0.48 });
+    /* ⚠ rot 决定椅背朝哪边。写 90 时白模把椅背摆在了南侧（机位这一侧），
+       正好挡在坐着的人前面 —— 实测第 9 镜（周砚初中近景）画面正中是一块椅背，
+       人只剩一个头顶露在上面。改成 270：椅背贴北墙、人在椅面前部，背后才有靠。 */
+    /* 椅子往北墙再贴 0.3m、椅背压到 1.22m：
+       原来椅子中心跟人只差 0.05m，1.42m 的椅背正好比坐姿头顶（约 1.44m）还高一点，
+       机位正对着拍时整个椅背横在主体前面，人只剩头顶露出来。
+       贴墙 + 压低之后，椅背落在人背后，坐着的人完整可读。 */
+    heroChair = addProp({ furn: 'highChair', name: '主位高背椅', w: 0.66, d: 0.66, h: 1.22 },
+      tableCX, room.y + 0.55, 270, { __hero: true, __seatH: 0.48 });
   }
   /* 绣墩 / 椅子：围着桌子均匀摆，数量按「四周五只绣墩」读 */
   const stoolN = /绣墩|圆鼓凳|鼓凳|凳/.test(text) ? countNear(text, /(?:四周|围)[^\d一两二三四五六七八九十]{0,4}([\d一两二三四五六七八九十]+)\s*[只个把张]/, 5) : 0;
@@ -304,12 +311,23 @@ function buildSet(kind, text, opts = {}) {
   if (/沙发/.test(text)) addProp({ furn: 'sofa', name: '沙发' }, room.x + room.w / 2, room.y + 0.75, 90);
   if (/床/.test(text)) addProp({ furn: 'bed', name: '床' }, room.x + room.w * 0.7, room.y + 1.4, 0);
   if (/盆栽|花盆|绿植/.test(text)) addProp({ furn: 'plant', name: '盆栽' }, room.x + room.w - 0.5, room.y + room.d - 0.5, 0);
-  /* 灯：至少一盏主光 */
+  /* 灯：至少一盏主光。
+     ⚠ 以前把灯笼按 1.5m 间隔横排在圆桌正上方（房间中轴线上），
+     白模的 lamp 是「1.7m 高的落地灯杆」，于是四根杆子就立在房间正中间，
+     任何从房间中心出发的机位都被挡掉半个画面 —— 实测第 2 镜画面左侧那堵"墙"就是它。
+     现在一律贴四角/贴墙摆，房间里侧永远留给机位。 */
   const lamps = (text.match(/灯笼|吊灯|油灯|纸灯笼/g) || []).length;
   const lampN = clamp(lamps || 1, 1, 4);
+  const lampSpots = [
+    { x: room.x + 0.5, y: room.y + 0.5 },
+    { x: room.x + room.w - 0.5, y: room.y + 0.5 },
+    { x: room.x + 0.5, y: room.y + room.d - 0.5 },
+    { x: room.x + room.w - 0.5, y: room.y + room.d - 0.5 },
+  ];
   for (let i = 0; i < lampN; i++) {
-    addProp({ furn: 'lantern', name: '纸灯笼', w: 0.32, d: 0.32, h: 2.0 },
-      table ? propCenter(table).x + (i - (lampN - 1) / 2) * 1.5 : room.x + room.w / 2, table ? propCenter(table).y - 0.2 : room.y + 1.2, 0, { __lamp: true });
+    const sp = lampSpots[i % lampSpots.length];
+    addProp({ furn: 'lantern', name: '纸灯笼', w: 0.3, d: 0.3, h: 1.7 },
+      sp.x, sp.y, 0, { __lamp: true });
   }
 
   /* 墙：方言「四方墙」，北墙（y 小）与东西墙都砌，南侧留开口给机位 */

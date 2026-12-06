@@ -573,8 +573,11 @@ body.theme-obsidian .modal, body.theme-gilt .modal { box-shadow: 0 30px 80px rgb
 .shot-frame { position: relative; background: #e9ecf1; overflow: hidden; border-bottom: 1px solid var(--border); }
 .shot-thumb { width: 100%; height: 100%; display: block; position: absolute; inset: 0; }
 .shot-img { width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; }
-.shot-frame-tags { position: absolute; left: 7px; top: 7px; display: flex; gap: 4px; }
-.shot-frame-tags .tag { background: rgba(255, 255, 255, 0.92); color: var(--text); border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(20,24,40,.12); }
+/* 卡片左上角的标签（景别 / 运镜 / 台词超时告警）。
+   ⚠ 必须 nowrap + 允许换行：卡片一窄，三个标签在 flex 里被压成「中 景」「自 由 机 位」
+   一个字一行，看着像乱码（实测第 4/5/10 张就是这样）。 */
+.shot-frame-tags { position: absolute; left: 7px; top: 7px; display: flex; gap: 4px; flex-wrap: wrap; max-width: calc(100% - 62px); }
+.shot-frame-tags .tag { background: rgba(255, 255, 255, 0.92); color: var(--text); border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(20,24,40,.12); white-space: nowrap; flex: 0 0 auto; }
 .shot-dur {
   position: absolute; right: 7px; top: 7px;
   font-size: 10.5px; font-weight: 700; color: var(--text);

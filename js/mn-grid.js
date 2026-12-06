@@ -31,7 +31,7 @@ import { moveByKey, sizeByKey, angleByKey } from './breakdown.js';
 import { CAMERA_MOVES, ANGLES, SHOT_SIZES } from './data.js';
 import { modal, toast, esc, copyText } from './ui.js';
 
-const VERSION_TEXT = '白日梦导演台 v1.25.2';
+const VERSION_TEXT = '白日梦导演台 v1.26.0';
 const moveByName = Object.fromEntries(CAMERA_MOVES.map(m => [m.name, m.key]));
 const angleByName = Object.fromEntries(ANGLES.map(a => [a.name, a.key]));
 const sizeByName = Object.fromEntries(SHOT_SIZES.map(s => [s.name, s.key]));
@@ -169,11 +169,27 @@ export function normShot(s, i = 0) {
   /* 搭过景的镜头 cameraMove 会被写成 'free'（白模只有自由机位才照 scene.cam 拍），
      但字幕带/镜号需要的是「极缓推近」这种语义 —— moveNote 留的就是它。 */
   const shownMove = s.moveNote || moveKey;
+  /* 格子里的字幕带第一行已经写了「中景 · 平视 · 缓推 · 1.7s」，
+     而 AI 导演台拆出来的 desc 开头又原样带着「中景，机位坐姿齐眼、固定后极缓推近，四人同框。」——
+     同一句话写两遍，还把本来就只有 1~2 行的正文挤爆、后半截被切掉。
+     这里把开头那句「纯规格」剥掉（要求它同时含景别词和机位/运镜词，避免误删正文）。 */
+  const rawDesc = String(s.desc || s.action || '');
+  let descClean = rawDesc;
+  {
+    const firstDot = rawDesc.search(/[。]/);
+    if (firstDot > 0 && firstDot <= 46) {
+      const head = rawDesc.slice(0, firstDot);
+      const hasSize = /大远景|远景|全景|中近景|中景|近景|特写|大特写/.test(head);
+      const hasCam = /机位|齐[胸腰眼膝]肩|固定|推近|推远|拉远|摇|跟移|环绕|仰|俯|手持/.test(head);
+      if (hasSize && hasCam) descClean = rawDesc.slice(firstDot + 1).replace(/^[，,、\s]+/, '').trim();
+    }
+    if (!descClean) descClean = rawDesc;
+  }
   return {
     raw: s,
     idx: i + 1,
     title: s.title || '',
-    desc: s.desc || s.action || '',
+    desc: descClean,
     dialogue: s.dialogue || '',
     duration: Math.max(0.5, +s.duration || 3),
     sizeKey, angleKey, moveKey,

@@ -810,7 +810,7 @@ class WhiteModelRenderer {
 
     /* ---- 收集多边形（场景 + 关节化演员） ---- */
     const polys = [];
-    const collectPart = (part, ax, ay, az, ayaw, ascale = 1) => {
+    const collectPart = (part, ax, ay, az, ayaw, ascale = 1, shadeMul = 1, isActor = false) => {
       for (const poly of part.polys) {
         const pts3 = [];
         let ok = true;
@@ -846,12 +846,16 @@ class WhiteModelRenderer {
         const dm = pts2.reduce((a, p2) => a + p2.d, 0) / pts2.length;
         let dmax = 0;
         for (const p2 of pts2) if (p2.d > dmax) dmax = p2.d;
-        polys.push({ pts: pts2, n, shade: poly.shade, d: dm, dmax, wc: [wcx / pts3.length, wcy / pts3.length, wcz / pts3.length] });
+        polys.push({ pts: pts2, n, shade: poly.shade * shadeMul, d: dm, dmax, isActor, wc: [wcx / pts3.length, wcy / pts3.length, wcz / pts3.length] });
       }
     };
     for (const part of buildScene((opts.scene && opts.scene.base) || this.scene)) collectPart(part, 0, 0, 0, 0, 1);
     for (const pp of propParts) collectPart(pp, 0, 0, 0, 0, 1);
-    for (const ap of parts) for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale);
+    /* 人物压暗 0.86：白模的人和白模的墙本来是同一个白色，
+       人贴着北墙/格窗站（坐）时整个融进背景，画面上根本看不出那里有人 ——
+       实测第 9 镜「周砚初中近景」里主体完全消失，只剩一把空椅子。
+       压暗一档就分得开了，也不影响白模「无材质、只读体积」的定位。 */
+    for (const ap of parts) for (const part of ap.parts) collectPart(part, ap.d.x, ap.d.liftY || 0, ap.d.z, ap.d.yaw, ap.d.scale, 0.86, true);
 
     if (cam.roll) { ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(cam.roll); ctx.translate(-W / 2, -H / 2); }
 
@@ -972,7 +976,15 @@ class WhiteModelRenderer {
       ctx.moveTo(poly.pts[0].x, poly.pts[0].y);
       for (let i = 1; i < poly.pts.length; i++) ctx.lineTo(poly.pts[i].x, poly.pts[i].y);
       ctx.closePath(); ctx.fill();
-      if (poly.d < 14 && !poly.wseg) { // 近处描边（墙段不描，免得出现竖缝）
+      if (poly.isActor) {
+        /* 人物描边：白模里人和墙是同一个白，坐姿/贴墙站的主体整块融进背景，
+           画面上完全看不出那里有个人（实测第 9 镜主体直接"消失"）。
+           深一点的描边把轮廓勾出来，白模才读得出「这是一个人」。 */
+        ctx.strokeStyle = isLight ? 'rgba(96,110,140,0.55)' : 'rgba(20,26,40,0.65)';
+        ctx.lineWidth = 1.15;
+        ctx.stroke();
+        ctx.lineWidth = 1;
+      } else if (poly.d < 14 && !poly.wseg) { // 近处描边（墙段不描，免得出现竖缝）
         ctx.strokeStyle = 'rgba(255,255,255,0.10)';
         ctx.stroke();
       }
