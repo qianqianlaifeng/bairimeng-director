@@ -1,23 +1,26 @@
 /* ============================================================
- * 白日梦导演台 · 故事板宫格引擎（v1.23.0）
+ * 白日梦导演台 · 故事板宫格引擎（v1.26.0）
  *
  * 干什么：把「一镜一张图」变成「一张能直接发出去的宫格故事板」。
- *   每一格优先用这一镜自己搭好的 3D 场景离屏渲染（和分镜板卡片缩略图同一口径），
- *   没有场景的镜回落成占位格，格子下方自动带 镜号 / 景别 / 角度 / 运镜 / 时长 / 台词，
- *   画面角上按运镜画分镜通用的运动箭头，同场次尽量不跨页。
  *
- * 为什么不让 AI 一次画整张宫格：2×3 个 16:9 格子整体是 32:27 ≈ 1.185:1，
- *   模型可选画幅里没有这个比例，硬塞必然裁切或留黑；而且一次画六格 ——
- *   单格糊了没法重抽，格子里的镜号和台词一定会崩成乱码。
- *   正确管线是「逐格出图 + 本地拼格」，所以这里同时提供「🧾 生图提示词包」：
- *   一条提示词对应一个格子，同学拿去即梦 / 豆包 / ComfyUI 逐张生成，
- *   再用「🖼 逐格回填」把图塞回来重拼。接了生图通道以后也是同一套格子。
+ * ★ v1.26.0 改动（用户明确要求）：**默认一次出整张宫格**。
+ *   以前这里是「逐格出图 + 本地拼格」，理由是「2×3 个 16:9 格子整体约 1.185:1，
+ *   模型可选画幅里没有这个比例」。这个理由站不住：
+ *     · 整张宫格的比例可以自己算（3 列 × 2 行、每格 16:9 → 48:9 = 5.33:1，
+ *       用 1536×1024 / 2048×1152 这类 3:2 画布画 3×2 分格完全装得下）；
+ *     · 真要「格子里不写字」，把镜号/台词交给本地字幕带叠上去就行，
+ *       不需要让模型把字画进格子里 —— 那正是老方案里字必崩的原因。
+ *   所以现在的默认路径是：
+ *     宫格直出（一次 API 调用画完整张）→ 本地叠镜号/景别/台词字幕带 → 下载
+ *   逐格出图（3D 静帧 / AI 逐格 / 手绘回填）保留为兜底：
+ *     接口不支持大画幅、某格画崩了要单抽、或本来就只想看白模走位时用它。
  *
  * 三段职责：
- *   1) normShot —— 抹平分镜板 shot 与 故事板 shot 的字段差异
- *                   （分镜板存英文 key + 白模 3D 场景；故事板存中文名 + dataURL）
- *   2) Stiller  —— 单格出图：WhiteModelRenderer 离屏静帧 / 已有图（sketch·image）解码
- *   3) composePages —— 版式规划、分页、字幕带、运镜箭头、页头页脚、导出 PNG
+ *   1) normShot       —— 抹平分镜板 shot 与 故事板 shot 的字段差异
+ *   2) Stiller        —— 单格出图：WhiteModelRenderer 离屏静帧 / 已有图解码
+ *   3) composePages   —— 版式规划、分页、字幕带、运镜箭头、页头页脚、导出 PNG
+ *   4) gridPromptOf   —— 整张宫格的生图提示词（一次画完）
+ *   5) overlaySheet   —— 把 AI 画的整张图切回每格、叠回本地字幕带
  *
  * 消费方：
  *   js/views-core.js —— 分镜板「🎛 宫格图」（ESM 直接 import）
@@ -72,7 +75,12 @@ const QUALITY = [
 const MAX_PAGE_W = 7600, MAX_PAGE_H = 7600;
 
 /* 格子内容的来源顺序：auto 手绘稿→3D→参考图；scene 只 3D；image 已有图优先 */
-const ORDER = { auto: ['sketch', '3d', 'image'], scene: ['3d'], image: ['sketch', 'image', '3d'] };
+const ORDER = {
+  auto: ['sketch', '3d', 'image'], scene: ['3d'],
+  image: ['sketch', 'image', '3d'],
+  /* ★ 'image2' = 「AI 逐格细画」：已经有 AI 图的先用 AI 图，没有的用白模撑住构图，绝不留空格 */
+  image2: ['sketch', 'image', '3d'],
+};
 
 const THEME = {
   light: { page: '#f2f4f8', card: '#ffffff', ink: '#22262f', muted: '#6b7280', line: 'rgba(60,70,90,.18)', band: '#ffffff', head: '#171a21', ground: '#d9dde5' },
@@ -158,6 +166,9 @@ export function normShot(s, i = 0) {
     : (cnToKey(s.shotSize, sizeByName, SIZE_CN) || cnToKey(cnScene, sizeByName, SIZE_CN) || 'MS');
   const angleKey = s.angle || cnToKey(s.angleCn, angleByName, ANGLE_CN) || 'eye';
   const moveKey = s.cameraMove || cnToKey(s.camera, moveByName, MOVE_CN) || 'static';
+  /* 搭过景的镜头 cameraMove 会被写成 'free'（白模只有自由机位才照 scene.cam 拍），
+     但字幕带/镜号需要的是「极缓推近」这种语义 —— moveNote 留的就是它。 */
+  const shownMove = s.moveNote || moveKey;
   return {
     raw: s,
     idx: i + 1,
@@ -166,10 +177,11 @@ export function normShot(s, i = 0) {
     dialogue: s.dialogue || '',
     duration: Math.max(0.5, +s.duration || 3),
     sizeKey, angleKey, moveKey,
+    moveShown: shownMove,
     moveSpeed: s.moveSpeed || 'std',
     sizeName: (sizeByKey[sizeKey] || {}).name || sizeKey,
     angleName: (angleByKey[angleKey] || {}).name || '平视',
-    moveName: (moveByKey[moveKey] || {}).name || '固定镜头',
+    moveName: (moveByKey[shownMove] || {}).name || ((moveByKey[moveKey] || {}).name) || '固定镜头',
     scene: boardScene,
     sceneKey: s.sceneKey || '',
     prompt: s.prompt || '',
@@ -256,11 +268,15 @@ class Stiller {
   }
   /* 一张静帧：跟分镜板卡片、动态分镜 mp4 完全同一套参数，三处画面才对得上 */
   render(ns, t = 0.55) {
-    const mv = moveByKey[ns.moveKey] || moveByKey.static;
+    /* 搭过景（scene.camPath 有起幅→落幅）→ 必须走 free：白模其余运镜都是绕原点的固定预设，
+       不看 scene.cam，人物一站到房间另一侧就整幅出画。运镜变化改由 camPath 插值承担。 */
+    const hasPath = !!(ns.scene && Array.isArray(ns.scene.camPath) && ns.scene.camPath.length >= 2);
+    const mv = hasPath ? { sim: { type: 'free' } } : (moveByKey[ns.moveKey] || moveByKey.static);
     this.r.setTheme({ ground: (ns.scene && ns.scene.floor) || this.base.ground });
     this.r.render(mv.sim, t, 'stand', {
       duration: ns.duration, hud: false, letterbox: false,
-      angle: ns.angleKey, size: ns.sizeKey, moveSpeed: ns.moveSpeed,
+      angle: hasPath ? 'eye' : ns.angleKey, size: hasPath ? 'MS' : ns.sizeKey,
+      moveSpeed: ns.moveSpeed,
       scene: ns.scene, aimY: ns.aimY ?? undefined, camH: ns.camH ?? undefined,
       focus: focusPointOf(ns.scene, ns.focusKind, ns.focusId, ns.aimY),
       focusKind: ns.focusKind || 'auto', showPaths: !!ns.showPath,
@@ -615,7 +631,159 @@ export async function composePages(cells, opt = {}) {
   return out;
 }
 
-/* ---------------- 七、生图提示词包 ---------------- */
+/* ---------------- 七、整张宫格直出 ----------------
+ * 一次调用画完整张宫格，再由本地 overlaySheet 叠字幕带。
+ * 这样做的三个好处（也是老方案没想通的地方）：
+ *   ① 四格/六格的人物长相、服装、光线自然一致 —— 同一张画里画的，不可能长成两个人；
+ *   ② 只花一次额度、一次等待；
+ *   ③ 格子里不写字 → 不会崩成乱码；镜号/台词由本地用「真字体」叠上去，永远清晰。
+ */
+
+/** 按画幅行列，挑一个模型一定认的画布尺寸（宽高都取 8 的信数，避免被裁） */
+export function sheetSizeOf(cellW, aw, ah, cols, rows) {
+  const gap = Math.round(cellW * 0.02), pad = Math.round(cellW * 0.045);
+  const capH = Math.round((cellW * ah / aw) * (ah >= aw ? 0.30 : 0.36));
+  const W = pad * 2 + cols * cellW + (cols - 1) * gap;
+  const H = pad * 2 + rows * (Math.round(cellW * ah / aw) + capH) + (rows - 1) * gap;
+  /* 贴到常见可选尺寸（512 的倍数），只要「不小于」目标就行 */
+  const snap = n => Math.max(512, Math.ceil(n / 64) * 64);
+  return { w: snap(W), h: snap(H), W, H };
+}
+
+/** 整张宫格的生图提示词：一次描述 N 个格子，明确「不要字」 */
+export function gridPromptOf(list, ctx = {}) {
+  const cols = Math.max(1, ctx.cols || 2), rows = Math.max(1, ctx.rows || 1);
+  const N = Math.min(list.length, cols * rows);
+  const items = list.slice(0, N);
+  const L = [];
+  L.push(`一张 ${cols} 列 × ${rows} 行的电影分镜故事板，共 ${N} 格，从左到右、从上到下依次排列，格间留细白缝。`);
+  L.push(`画幅：横版整张；每格内部构图=对应镜头的景别与角度；统一同一场景、同一批人物、同一套光线，人物长相与服装从头到尾不许变。`);
+  if (ctx.title) L.push(`片名：${ctx.title}（不要写进画面里）。`);
+  /* 全局风格：整段沿用，保证 N 格是同一部片 */
+  const st = String(ctx.style || '').replace(/\s+/g, ' ').trim();
+  if (st) L.push(`【统一风格，N 格一致】${st.slice(0, 900)}`);
+  const neg = String(ctx.negative || '').replace(/\s+/g, ' ').trim();
+  L.push(`【绝对不许出现】任何文字、字幕、对白、镜号、字母、数字、水印、logo、版权标识、彩色圆点或色标、分屏边框以外的拼贴、畸形手、多余手指、重复人脸、同一格里出现两个人一样的脸。`);
+  if (neg) L.push(`【负向】${neg.slice(0, 500)}`);
+  L.push('');
+  items.forEach((ns, i) => {
+    const r = Math.floor(i / cols) + 1, c = i % cols + 1;
+    const bits = [];
+    bits.push(`第${r}行第${c}格：${ns.sizeName}·${ns.angleName}`);
+    if (ns.desc) bits.push(ns.desc);
+    if (ns.space) bits.push(`摆位：${ns.space}`);
+    if (ns.action) bits.push(`动作：${ns.action}`);
+    L.push(bits.join('；'));
+  });
+  return L.join('\n');
+}
+
+/**
+ * 把 AI 画好的「整张宫格图」切成 N 格，再叠回本地字幕带，返回新的 canvas。
+ * @param {HTMLImageElement} im  整张宫格图
+ * @param {Array} cells          renderStills 的输出（只用来取 ns 与顺序）
+ * @param {Object} opt           与 composePages 相同的版式参数
+ */
+export function overlaySheet(im, cells, opt = {}) {
+  const [aw, ah] = aspectWH(opt.aspect);
+  const cellW = Math.max(320, Math.round(opt.cellW || 960));
+  const cellH = Math.round(cellW * ah / aw / 2) * 2;
+  const capH = opt.meta === false ? 0 : Math.round(cellH * (ah >= aw ? 0.30 : 0.36));
+  const gap = Math.round(cellW * 0.02);
+  const pad = Math.round(cellW * 0.045);
+  const headH = opt.title ? Math.round(cellW * 0.14) : Math.round(cellW * 0.03);
+  const footH = Math.round(cellW * 0.055);
+  const th = opt.dark ? THEME.dark : THEME.light;
+
+  let cols = Math.max(1, opt.cols || 2), rows = Math.max(1, opt.rows || 1);
+  while (headH + footH + pad * 2 + rows * (cellH + capH) + (rows - 1) * gap > MAX_PAGE_H && rows > 1) rows--;
+  const per = Math.max(1, cols * rows);
+  const pages = opt.pages || packPages(cells, per);
+  const pageW = pad * 2 + cols * cellW + (cols - 1) * gap;
+  const pageH = headH + footH + pad * 2 + rows * (cellH + capH) + (rows - 1) * gap;
+
+  const date = new Date();
+  const stamp = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const out = [];
+
+  pages.forEach((page, pi) => {
+    const cv = document.createElement('canvas');
+    cv.width = pageW; cv.height = pageH;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = th.page; ctx.fillRect(0, 0, pageW, pageH);
+
+    if (opt.title) {
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = th.head;
+      ctx.font = `800 ${Math.round(cellW * 0.055)}px ${FONT}`;
+      ctx.fillText(String(opt.title).slice(0, 40), pad, headH * 0.52);
+      ctx.fillStyle = th.muted;
+      ctx.font = `600 ${Math.round(cellW * 0.028)}px ${FONT}`;
+      const meta = `第 ${pi + 1}/${pages.length} 页 · 本页 ${page.length} 镜 · 全片 ${cells.length} 镜 · ${opt.aspect || '16:9'} · AI 宫格直出`;
+      ctx.textAlign = 'right';
+      ctx.fillText(meta, pageW - pad, headH * 0.56);
+      ctx.textAlign = 'left';
+    }
+    ctx.fillStyle = th.line;
+    ctx.fillRect(pad, headH - Math.round(cellW * 0.012), pageW - pad * 2, 1);
+
+    /* 每格：从整张图里按「均分网格」切片。
+       模型画格子时通常均匀分格，所以按等分切是最稳的；
+       格缝留一点内缩（inset），把模型画的白缝裁掉，画面才不会被缝切到。 */
+    const inset = Math.min(cellW, cellH) * 0.012;
+    page.forEach((c, ci) => {
+      const gx = ci % cols, gy = Math.floor(ci / cols);
+      const x = pad + gx * (cellW + gap);
+      const y = headH + pad + gy * (cellH + capH + gap);
+      const ns = c.ns;
+      ctx.fillStyle = th.card;
+      roundRect(ctx, x, y, cellW, cellH + capH, Math.round(cellW * 0.012)); ctx.fill();
+
+      /* 该格在原图上的切片位置 */
+      const sw = im.naturalWidth / cols, sh = im.naturalHeight / rows;
+      const sx = gx * sw + inset, sy = gy * sh + inset;
+      const sW = Math.max(1, sw - inset * 2), sH = Math.max(1, sh - inset * 2);
+      ctx.save();
+      roundRect(ctx, x + 0.5, y + 0.5, cellW - 1, cellH - 1, Math.round(cellW * 0.012));
+      ctx.clip();
+      /* 等比铺满（cover）：切片比例与格子比例可能差一点点，宁可裁一点也不要留白边 */
+      const sc = Math.max(cellW / sW, cellH / sH);
+      const dw = sW * sc, dh = sH * sc;
+      ctx.drawImage(im, sx, sy, sW, sH, x + (cellW - dw) / 2, y + (cellH - dh) / 2, dw, dh);
+      ctx.restore();
+
+      ofDrawBadge(ctx, ns, x, y, cellW, cellH);
+      ctx.strokeStyle = th.line; ctx.lineWidth = 1;
+      roundRect(ctx, x + 0.5, y + 0.5, cellW - 1, cellH + capH - 1, Math.round(cellW * 0.012));
+      ctx.stroke();
+      if (capH) drawCaption(ctx, ns, x, y + cellH, cellW, capH, th);
+    });
+
+    ctx.fillStyle = th.muted;
+    ctx.font = `500 ${Math.round(cellW * 0.022)}px ${FONT}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${VERSION_TEXT} · ${stamp}`, pad, pageH - footH * 0.5);
+    ctx.textAlign = 'right';
+    ctx.fillText(pages.length > 1 ? `${pad2(page[0].ns.idx)}–${pad2(page[page.length - 1].ns.idx)} 镜` : '全片连续镜头', pageW - pad, pageH - footH * 0.5);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    out.push(cv);
+  });
+  return out;
+}
+function ofDrawBadge(ctx, ns, x, y, cellW, cellH) {
+  const accent = ACCENT[hashKey(ns.sceneKey || ns.idx) % ACCENT.length];
+  const bw = cellW * 0.085, bh = cellH * 0.13;
+  ctx.save();
+  ctx.fillStyle = accent;
+  roundRect(ctx, x + cellW * 0.018, y + cellH * 0.018, bw, bh, bh * 0.26); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = `800 ${Math.round(bh * 0.62)}px ${FONT}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(pad2(ns.idx), x + cellW * 0.018 + bw / 2, y + cellH * 0.018 + bh / 2 + 1);
+  ctx.restore();
+}
+
+/* ---------------- 八、生图提示词包 ---------------- */
 function sceneCast(ns) {
   const objs = (ns.scene && ns.scene.objects) || [];
   const names = [];
@@ -667,7 +835,7 @@ export function promptPack(list, ctx = {}) {
   }).join('\n');
 }
 
-/* ---------------- 八、弹窗（分镜板与故事板共用） ---------------- */
+/* ---------------- 九、弹窗（分镜板与故事板共用） ---------------- */
 export function openGridModal(cfg = {}) {
   const raw = cfg.shots || [];
   if (!raw.length) { toast('一条镜头都没有，先拆镜或加镜', 'warn'); return null; }
@@ -677,40 +845,38 @@ export function openGridModal(cfg = {}) {
     /* AI 导演台按「剧情节拍数」算好的宫格数优先，用户仍可在下拉里改 */
     preset: (cfg.preset && PRESETS.some(x => x.key === cfg.preset)) ? cfg.preset : autoPreset,
     quality: 'md',
-    mode: 'auto',
+    mode: 'sheet',           // ★ 默认「整张直出」；'auto'/'scene'/'image' 是逐格兜底
     meta: true, arrows: true, title: true, dark: false,
   };
   const body = `
     <div class="bdm-grid">
       <div class="bdm-grid-side">
-        <p class="dim" style="margin-top:0">${list.filter(x => x.scene).length}/${list.length} 镜有 3D 场景能自动出图，其余回落成占位格或走「🧾 提示词包」让 AI 逐格画。</p>
+        <p class="dim bdm-grid-lead" style="margin-top:0">一张宫格图＝一次生成。按剧情节拍自动排版，镜号 / 景别 / 运镜 / 台词由本地叠上去，格子里不画字，所以永远清晰。</p>
+        <div class="bdm-grid-mode">
+          <button class="bdm-mode-btn on" data-mode="sheet"><b>🖼 整张直出</b><span>一次画完整张宫格 · 最省事</span></button>
+          <button class="bdm-mode-btn" data-mode="auto"><b>🎬 逐格 · 3D 白模</b><span>只画白模走位，不花额度</span></button>
+          <button class="bdm-mode-btn" data-mode="aigen"><b>🤖 逐格 · AI 细画</b><span>一格一抽，慢但可单格重画</span></button>
+        </div>
         <label class="bdm-grid-row"><span>版式</span>
           <select data-k="preset">${PRESETS.map(p => `<option value="${p.key}" ${p.key === state.preset ? 'selected' : ''}>${p.name}</option>`).join('')}</select></label>
         <label class="bdm-grid-row"><span>每格画质</span>
           <select data-k="quality">${QUALITY.map(q => `<option value="${q.key}" ${q.key === state.quality ? 'selected' : ''}>${q.name}</option>`).join('')}</select></label>
-        <label class="bdm-grid-row"><span>格子内容</span>
-          <select data-k="mode">
-            <option value="auto">自动：手绘稿 → 3D 场景 → 参考图</option>
-            <option value="scene">只用 3D 场景（重渲一遍）</option>
-            <option value="image">已有图优先（AI 出图 / 参考图）</option>
-          </select></label>
         <div class="bdm-grid-cks">
           <label><input type="checkbox" data-k="meta" checked> 字幕带（镜号/景别/运镜/时长/台词）</label>
-          <label><input type="checkbox" data-k="arrows" checked> 运镜箭头（推/拉/移/摇/绕）</label>
+          <label><input type="checkbox" data-k="arrows" checked> 运镜箭头（逐格模式生效）</label>
           <label><input type="checkbox" data-k="title" checked> 页头片名 + 页码</label>
           <label><input type="checkbox" data-k="dark"> 深色底</label>
         </div>
         <div class="bdm-grid-btns">
-          <button class="btn btn-primary" data-act="build">🎨 生成宫格</button>
+          <button class="btn btn-primary" data-act="go">✨ 一键出宫格</button>
           <button class="btn btn-ghost" data-act="pack">🧾 生图提示词包</button>
           <button class="btn btn-ghost" data-act="fill">🖼 逐格回填</button>
-          <button class="btn" data-act="aigen">🤖 AI 逐格生图</button>
           <button class="btn btn-ghost" data-act="dl" disabled>📥 下载 PNG</button>
         </div>
         <div class="bdm-grid-prog" hidden><i></i><span></span></div>
       </div>
       <div class="bdm-grid-view">
-        <div class="bdm-grid-empty">左边点「🎨 生成宫格」<br><small>同一场次会尽量排在同一页</small></div>
+        <div class="bdm-grid-empty">左边点「✨ 一键出宫格」<br><small>整张直出：一次生成 · 一次等待 · 人物前后一致</small></div>
       </div>
     </div>`;
   const m = modal({ title: `🎛 宫格故事板 · ${esc(cfg.title || '')}`, body, wide: true, onClose: cfg.onClose || null });
@@ -720,8 +886,14 @@ export function openGridModal(cfg = {}) {
   const bar = B.querySelector('.bdm-grid-prog i');
   const ptxt = B.querySelector('.bdm-grid-prog span');
   const dlBtn = B.querySelector('[data-act="dl"]');
+  const goBtn = B.querySelector('[data-act="go"]');
   B.querySelectorAll('select[data-k]').forEach(s => s.onchange = () => { state[s.dataset.k] = s.value; });
   B.querySelectorAll('input[data-k]').forEach(c => c.onchange = () => { state[c.dataset.k] = !!c.checked; });
+  B.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
+    state.mode = b.dataset.mode;
+    B.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('on', x === b));
+    goBtn.textContent = state.mode === 'sheet' ? '✨ 一键出宫格' : '✨ 出宫格（逐格）';
+  });
   let canvases = [], cells = [];
 
   const optOf = () => {
@@ -735,23 +907,11 @@ export function openGridModal(cfg = {}) {
     };
   };
 
-  async function build() {
-    const opt = optOf();
-    dlBtn.disabled = true;
-    prog.hidden = false;
-    ptxt.textContent = '逐格出图…';
-    cells = await renderStills(list, { ...opt, mode: state.mode, dark: state.dark },
-      (d, total, ns) => { bar.style.width = Math.round(d / total * 70) + '%'; ptxt.textContent = `第 ${d}/${total} 镜 · ${ns.title || ns.desc || ''}`.slice(0, 26); });
-    ptxt.textContent = '拼图…';
-    await sleep(0);
-    try { canvases = await composePages(cells, opt); }
-    catch (e) { toast('拼图失败：' + (e && e.message || e), 'warn'); prog.hidden = true; return; }
-    bar.style.width = '100%';
-    ptxt.textContent = `${canvases.length} 页 · ${canvases[0].width}×${canvases[0].height}`;
-    setTimeout(() => { prog.hidden = true; }, 700);
+  function el2(html) { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; }
+
+  function showCanvases(note) {
     view.innerHTML = '';
-    const miss = cells.filter(c => c.from === 'none').length;
-    if (miss) view.appendChild(el2(`<div class="bdm-grid-warn">还有 ${miss} 格没有画面：可以点「🎬 一键搭景」让 3D 出图，或点「🧾 生图提示词包」把这几格丢给 AI，再「🖼 逐格回填」。</div>`));
+    if (note) view.appendChild(el2(`<div class="bdm-grid-warn">${note}</div>`));
     canvases.forEach((cv, i) => {
       const img = document.createElement('img');
       img.src = cv.toDataURL('image/png');
@@ -761,9 +921,105 @@ export function openGridModal(cfg = {}) {
     dlBtn.disabled = !canvases.length;
   }
 
-  function el2(html) { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; }
+  /* ---- 主路径：一次画完整张宫格 ---- */
+  async function buildSheet() {
+    const st = window.__bdm;
+    const api = st && st.settings && st.settings.imageApi;
+    if (!api || !api.url) {
+      toast('还没配生图接口：可以先去「设置 → 生图接口」，或直接用「🎬 逐格 · 3D 白模」出图（不花额度）', 'warn');
+      return;
+    }
+    const opt = optOf();
+    const plan = planGrid(list.length, state.preset);
+    const { w, h } = sheetSizeOf(opt.cellW, opt.aw, opt.ah, plan.cols, plan.rows);
+    /* 每页最多画一屏（per 格），超过就分页逐张画 */
+    const pages = packPages(list.map((ns, i) => ({ ns, idx: ns.idx, url: null, from: 'none' })), plan.per);
 
-  B.querySelector('[data-act="build"]').onclick = () => build();
+    canvases = [];
+    dlBtn.disabled = true;
+    prog.hidden = false; bar.style.width = '4%';
+    const mod = await import('./ai-director.js');
+    try {
+      for (let pi = 0; pi < pages.length; pi++) {
+        const page = pages[pi];
+        ptxt.textContent = `整张直出 · 第 ${pi + 1}/${pages.length} 页（${plan.cols}×${plan.rows} · ${w}×${h}）`;
+        const prompt = gridPromptOf(page.map(c => c.ns), {
+          cols: plan.cols, rows: plan.rows, title: cfg.title || '',
+          style: [cfg.style, cfg.gridStyle].filter(Boolean).join('；'),
+          negative: cfg.negative || '',
+        });
+        const url = await mod.callImageAPI(api, prompt, { size: `${w}x${h}` });
+        const im = await loadImg(url);
+        if (!im) throw new Error('第 ' + (pi + 1) + ' 页拿到的图读不出来');
+        bar.style.width = Math.round((pi + 0.7) / pages.length * 100) + '%';
+        /* 叠字幕带：cellW 按「整张图宽 / 列数」反算，切格才不会被拉变形 */
+        const o2 = Object.assign({}, opt, {
+          cellW: Math.round(im.naturalWidth / plan.cols * 0.98),
+          cols: plan.cols, rows: plan.rows, per: plan.per,
+          pages: [page],
+        });
+        const pgs = overlaySheet(im, page, o2);
+        canvases = canvases.concat(pgs);
+        showCanvases();
+      }
+      bar.style.width = '100%';
+      ptxt.textContent = `${canvases.length} 页 · ${canvases[0].width}×${canvases[0].height} · 整张直出`;
+      setTimeout(() => { prog.hidden = true; }, 900);
+      toast(`宫格已出：${canvases.length} 页 ✨`, 'ok');
+    } catch (e) {
+      prog.hidden = true;
+      toast('整张直出失败：' + (e && e.message || e) + '　—— 可以换「逐格 · 3D 白模」兜底', 'warn');
+    }
+  }
+
+  /* ---- 兜底路径：逐格（3D 白模 / AI 逐格） ---- */
+  async function buildCells(mode) {
+    const opt = optOf();
+    dlBtn.disabled = true;
+    prog.hidden = false;
+    ptxt.textContent = mode === 'aigen' ? 'AI 逐格生图…' : '逐格出白模…';
+    cells = await renderStills(list, { ...opt, mode: mode === 'aigen' ? 'image2' : mode, dark: state.dark },
+      (d, total, ns) => { bar.style.width = Math.round(d / total * 70) + '%'; ptxt.textContent = `第 ${d}/${total} 镜 · ${ns.title || ns.desc || ''}`.slice(0, 26); });
+    ptxt.textContent = '拼图…';
+    await sleep(0);
+    try { canvases = await composePages(cells, opt); }
+    catch (e) { toast('拼图失败：' + (e && e.message || e), 'warn'); prog.hidden = true; return; }
+    bar.style.width = '100%';
+    ptxt.textContent = `${canvases.length} 页 · ${canvases[0].width}×${canvases[0].height}`;
+    setTimeout(() => { prog.hidden = true; }, 700);
+    const miss = cells.filter(c => c.from === 'none').length;
+    showCanvases(miss ? `还有 ${miss} 格没有画面：点「🎬 逐格 · 3D 白模」让白模占位、或「🖼 逐格回填」把图塞回来。` : '');
+  }
+
+  async function buildCellsAI() {
+    const st = window.__bdm;
+    const api = st && st.settings && st.settings.imageApi;
+    if (!api || !api.url) { toast('先到「设置 → 生图接口」配置', 'warn'); return; }
+    const opt = optOf();
+    prog.hidden = false; bar.style.width = '2%';
+    const ctx = { title: cfg.title || '故事板', aspect: cfg.aspect || '16:9', style: cfg.style || '', negative: cfg.negative || '' };
+    try {
+      const mod = await import('./ai-director.js');
+      const shots = cfg.shots || [];
+      const attach = (s, i, url) => cfg.onCellArt ? cfg.onCellArt(i, url) : st.attachSketch(s.id, dataURLToBlob(url));
+      const r = await mod.generateCellImages(st, shots, api, ctx, pr => {
+        bar.style.width = Math.round((pr.done + pr.failed) / Math.max(1, pr.total) * 100) + '%';
+        ptxt.textContent = `AI 生图 ${pr.done + pr.failed}/${pr.total} 格 · 失败 ${pr.failed}`;
+      }, null, (s, i) => imagePromptOf(list[i] || s, ctx), attach);
+      artCache.clear();
+      toast(r.done ? `已画好 ${r.done} 格，正在拼宫格` : '一格都没画出来，检查生图接口配置', r.done ? 'ok' : 'warn');
+      if (r.done) await buildCells('image'); else prog.hidden = true;
+    } catch (err) {
+      prog.hidden = true;
+      toast('AI 生图失败：' + (err && err.message || err), 'warn');
+    }
+  }
+
+  goBtn.onclick = () => {
+    if (state.mode === 'sheet') return buildSheet();
+    if (state.mode === 'aigen') return buildCellsAI();
+    return buildCells('auto');
+  };
   B.querySelector('[data-act="dl"]').onclick = async () => {
     const base = (cfg.title || '故事板').replace(/[\\/:*?"<>|]/g, '_').slice(0, 28);
     for (let i = 0; i < canvases.length; i++) {
@@ -775,43 +1031,9 @@ export function openGridModal(cfg = {}) {
   };
   B.querySelector('[data-act="pack"]').onclick = () => openPackModal(cfg, list, cells, { ...optOf(), preset: state.preset });
   B.querySelector('[data-act="fill"]').onclick = () => openFillModal(cfg, list, () => {
-    artCache.clear();          // 回填后要重读，不然还是拿旧图
-    if (state.mode === 'scene') { state.mode = 'auto'; const sel = B.querySelector('select[data-k="mode"]'); if (sel) sel.value = 'auto'; }
-    build();
+    artCache.clear();
+    buildCells('auto');
   });
-
-  /* AI 逐格生图：调用户自己配的生图接口，画完直接回填并重新拼宫格 */
-  B.querySelector('[data-act="aigen"]').onclick = async e => {
-    const st = window.__bdm;
-    const api = st && st.settings && st.settings.imageApi;
-    if (!api || !api.url) {
-      toast('先到「设置 → 生图接口」配置，免费接口可一键填', 'warn');
-      return;
-    }
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    prog.hidden = false; bar.style.width = '2%';
-    const ctx = { title: cfg.title || '故事板', aspect: cfg.aspect || '16:9', style: cfg.style || '', negative: cfg.negative || '' };
-    try {
-      const mod = await import('./ai-director.js');
-      const shots = cfg.shots || [];
-      const attach = (s, i, url) => cfg.onCellArt
-        ? cfg.onCellArt(i, url)
-        : st.attachSketch(s.id, dataURLToBlob(url));
-      const r = await mod.generateCellImages(st, shots, api, ctx, pr => {
-        bar.style.width = Math.round((pr.done + pr.failed) / Math.max(1, pr.total) * 100) + '%';
-        ptxt.textContent = `AI 生图 ${pr.done + pr.failed}/${pr.total} 格 · 失败 ${pr.failed}`;
-      }, null, (s, i) => imagePromptOf(list[i] || s, ctx), attach);
-      artCache.clear();
-      state.mode = 'image';
-      const sel = B.querySelector('select[data-k="mode"]'); if (sel) sel.value = 'image';
-      toast(r.done ? `已画好 ${r.done} 格，正在拼宫格` : '一格都没画出来，检查生图接口配置', r.done ? 'ok' : 'warn');
-      if (r.done) await build(); else prog.hidden = true;
-    } catch (err) {
-      prog.hidden = true;
-      toast('AI 生图失败：' + (err && err.message || err), 'warn');
-    } finally { btn.disabled = false; }
-  };
   return m;
 }
 
@@ -824,7 +1046,7 @@ function openPackModal(cfg, list, cells, opt) {
     negative: cfg.negative || '文字、字幕、水印、logo、多余手指、畸形手、塑料脸、拼贴多格、黑边',
   };
   const body = `
-    <p class="dim" style="margin-top:0">一条提示词＝一个格子。逐张生成再「🖼 逐格回填」拼成宫格，比让 AI 一次画整张宫格稳得多（格子整体比例模型对不上，格里的字必崩）。</p>
+    <p class="dim" style="margin-top:0">一条提示词＝一个格子，适合拿去别的生图工具逐张画、再「🖼 逐格回填」拼回宫格。若想一次出整张，直接用主按钮「✨ 一键出宫格」。</p>
     <div class="bdm-grid-row"><span>风格锁</span><input class="input" data-k="style" value="${esc(ctx.style)}"></div>
     <div class="bdm-grid-row"><span>负向锁</span><input class="input" data-k="negative" value="${esc(ctx.negative)}"></div>
     <textarea class="input bdm-pack" rows="16" spellcheck="false"></textarea>

@@ -170,6 +170,19 @@ const CAMERA_MOVES = [
 /* 运镜分类 */
 const MOVE_CATS = ['固定', '推拉', '横移', '纵向', '环绕', '跟随', '特殊'];
 
+/**
+ * 镜头策划上「写的运镜」到底是什么。
+ * 搭过 3D 景的镜头 cameraMove 会被统一成 'free'（白模只有自由机位才照 scene.cam 拍），
+ * 真正想表达的运镜语义存在 moveNote 里。任何要显示/导出运镜名的地方都必须走这个函数，
+ * 否则分镜板、提示词工坊、拉片台会整齐地写「自由机位」，导演写的「极缓推近」全丢了。
+ */
+const MOVE_BY_KEY = {};
+CAMERA_MOVES.forEach(m => { MOVE_BY_KEY[m.key] = m; });
+function moveOfShot(s) {
+  const k = (s && (s.moveNote || s.cameraMove)) || 'static';
+  return MOVE_BY_KEY[k] || MOVE_BY_KEY.static || { key: k, name: k, sim: { type: 'static' } };
+}
+
 /* ---------------- 景别 ---------------- */
 const SHOT_SIZES = [
   { key: 'ELS', name: '大远景', prompt: '大远景，人物极小环境占满画面，extreme wide shot, epic landscape' },
@@ -308,4 +321,5 @@ export {
   CAMERA_MOVES, MOVE_CATS, SHOT_SIZES, ANGLES, TRANSITIONS,
   PROMPT_TEMPLATES, STYLE_BANK, LEVELS, BADGES,
   THEMES, BACKGROUNDS, ACTOR_ACTIONS, STAGE_SCENES,
+  moveOfShot, MOVE_BY_KEY,
 };

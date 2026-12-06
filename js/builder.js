@@ -211,8 +211,10 @@ export function mnToShotScene(st) {
         h: Math.max(0.3, (+dc.ty || 0) + Math.abs(dc.r * Math.cos(dc.phi || 1.0))),
         fov,
         /* 把「看向哪里」一起带过去。以前只留机位高度，目标点蒸发，
-           白模渲染只能写死看 1.15m —— 特写就拍成肚子了。 */
-        tx: +dc.tx || 0, ty: (+dc.ty || 0), tz: +dc.tz || 0,
+           白模渲染只能写死看 1.15m —— 特写就拍成肚子了。
+           ⚠ 目标点必须跟对象一起平移：上面把整份场景挪到以原点为中心了，
+             机位目标不动就会和人差出一整个房间中心，画面上表现为「人全在画外」。 */
+        tx: (+dc.tx || 0) - center.x, ty: (+dc.ty || 0), tz: (+dc.tz || 0) - center.z,
       }
     : { az: 25, dist: 7.5, h: 1.8, fov, tx: 0, ty: 1.15, tz: 0 };
 

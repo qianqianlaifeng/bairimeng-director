@@ -35,6 +35,28 @@
   const lensToFov = mm => clamp(2 * Math.atan(12 / clamp(mm, 8, 300)) * 180 / Math.PI, 8, 100);
 
   /* ---------- 判定：这段文本是不是「时间码分镜」提示词 ---------- */
+  /* 「镜头N，…  0-1.70秒 …」这种一行一镜、时间码写在句中（不在行首）的写法，
+     以前 TC_RE 只认行首，整条提示词被判成「不是时间码分镜」，
+     于是被按行拆成表格 → 一行一镜、时长全默认、预览不动。
+     这里单独认出来：行首镜头号 + 行内任意位置出现 a-b秒 / a-bs 区间。 */
+  const SHOT_HEAD = /^\s*(?:镜头|镜号|shot|SHOT)\s*([0-9]{1,3})\s*[，,、.。:：\s]/;
+  const INLINE_TC = /(\d+(?:\.\d+)?)\s*(?:[–—~─]|至|到|-)\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b|S\b)?/;
+  function shotNumLines(text) {
+    const out = [];
+    String(text || '').split(/\r?\n/).forEach((l, i) => {
+      const h = SHOT_HEAD.exec(l);
+      if (!h) return;
+      const body = l.slice(h[0].length - 1);
+      let a = null, b = null;
+      const m = INLINE_TC.exec(body);
+      if (m) {
+        const x = parseFloat(m[1]), y = parseFloat(m[2]);
+        if (isFinite(x) && isFinite(y) && y > x && (y - x) >= 0.3 && (y - x) <= 30) { a = x; b = y; }
+      }
+      out.push({ i, no: parseInt(h[1], 10), a, b, rest: body.trim() });
+    });
+    return out;
+  }
   function tcLines(text) {
     const out = [];
     String(text || '').split(/\r?\n/).forEach((l, i) => {
@@ -48,6 +70,13 @@
   function looksLike(text) {
     const t = String(text || '');
     if (t.length < 40) return false;
+    /* 先认「一行一镜·时间码在句中」的写法 */
+    const sn = shotNumLines(t);
+    if (sn.length >= 2) {
+      const withTc = sn.filter(x => x.a != null).length;
+      /* 连续编号 + 至少两镜带时间区间 = 这就是分镜表，不用再看 mm/机位词 */
+      if (withTc >= 2) return true;
+    }
     const n = tcLines(t).length;
     if (n < 2) return false;
     /* 表格 CSV 里也可能有「1.5-3.0」这种格子，所以还要求有分镜的样子：
@@ -103,7 +132,13 @@
     /* 「只给两把剑与交点／贴着交汇处」这种取景对象只能看镜头规格句：
        正文里出现「剑尖沉回中线」是动作，不是特写（E1 曾被这条误判成 CU） */
     if (/只给|交汇处|交点|贴着|局部|细节/.test(spec) && !/同框/.test(spec)) return mm >= 85 ? 'ECU' : 'CU';
-    if (/三层同框|四层|同框.*(桃树|人)|全景|群像|收势|拉开.*(四|五)人/.test(spec + ' ' + body)) return 'LS';
+    /* 判景别先看**规格句自己写的景别**：`中景、四人同框` 是中景，
+       不能因为「同框」两个字就抬成远景（以前这条会把四人同框中景误判成 LS） */
+    const named = /大远景|极远景/.test(spec) ? 'ELS' : /全景|远景/.test(spec) ? 'LS'
+      : /中近景/.test(spec) ? 'MCU' : /中景/.test(spec) ? 'MS'
+        : /近景/.test(spec) ? 'CU' : /特写|大特写/.test(spec) ? 'ECU' : null;
+    if (named) return named;
+    if (/三层同框|四层同框|全景|群像|收势|拉开.*(四|五)人|四人全在景/.test(spec + ' ' + body)) return 'LS';
     if (mm) {
       if (mm >= 95) return 'ECU';
       if (mm >= 70) return 'CU';
@@ -190,6 +225,96 @@
       .trim();
   }
 
+  /* ---------- 一行一镜解析 ----------
+     对应写法：`镜头1，中景，机位坐姿齐眼、固定后极缓推近，四人同框。0-1.70秒 门被推开…「台词」…`
+     一行就是完整一镜，没有 ⑩ 段、没有行首 [a–b]。
+     规格句＝镜头号后面那句（以「，」分隔，含景别/机位/运镜词），后面接动作正文。 */
+  function parseInlineShots(raw, secs, sn, refs, cast, warnings) {
+    const shots = [];
+    let prevEnd = null;
+    sn.forEach((ln, k) => {
+      const next = sn[k + 1];
+      /* 一镜的正文 = 本行到下一镜行之前的全部内容（含换行续写的那几行） */
+      const lines = raw.split(/\r?\n/);
+      const body = lines.slice(ln.i, next ? next.i : lines.length).join('\n').trim();
+      /* ln.rest 以「镜头N」后面的那个标点开头，先剥掉，否则 note 里会出现「镜头1 · ，中景」 */
+      const specRaw = ln.rest.replace(/^[，,、.。:：\s]+/, '');
+      const specPart = specRaw.split(/[。]/)[0] || '';
+      /* 时间区间在图里写得不一定带「秒」，用 INLINE_TC 抓第一个 a-b */
+      const a = ln.a, b = ln.b;
+      const dur = (a != null && b != null) ? Math.round((b - a) * 10) / 10 : null;
+      /* 正文＝去掉镜头号与规格句之后的部分 */
+      let desc = body.replace(/^\s*(?:镜头|镜号|shot)\s*\d+\s*[，,、.。:：\s]?/i, '');
+      desc = desc.replace(INLINE_TC, (m) => '').trim();
+      if (specPart) desc = desc.replace(specPart, '').replace(/^[，,、\s]+/, '');
+      desc = stripLocks(desc).slice(0, 420);
+      /* 景别/角度/运镜：从规格句 + 正文头部一起读（都写过一次，认哪个都行） */
+      const sizeText = specPart + ' ' + desc.slice(0, 40);
+      const mmM = MM_RE.exec(specPart);
+      const mm = mmM ? +mmM[1] : null;
+      const sizeKey = sizeOf(specPart, sizeText, mm);
+      const camH = firstHit(CAM_H, specPart);
+      const dlg = quotes(body);
+      const label = '镜头' + (ln.no || (k + 1));
+      if (dur == null) warnings.push(`${label} 没读出时间区间，先按 3 秒`);
+      if (a != null && prevEnd != null && Math.abs(a - prevEnd) > 0.06) warnings.push(`${label} 与上一镜之间有 ${(a - prevEnd).toFixed(1)} 秒空档`);
+      if (b != null) prevEnd = b;
+      shots.push({
+        desc: desc || specPart || label,
+        dialogue: dlg.slice(0, 3).join(' / ').slice(0, 200),
+        duration: dur == null ? 3 : dur,
+        shotSize: sizeKey || 'MS',
+        angle: angleOf(specPart, sizeText),
+        cameraMove: moveOf(specPart),
+        moveSpeed: speedOf(desc),
+        aimY: null,
+        camH: camH == null ? null : camH,
+        lens: mm,
+        from: a, to: b,
+        cast: castOf(specPart + ' ' + body, cast),
+        beats: beatsOf(body),
+        purpose: (/情绪目的\s*[＝=:：]([^。\n]{1,60})/.exec(body) || [])[1] || '',
+        sceneKey: '',
+        note: [label, specPart.replace(/\s+/g, ' ').slice(0, 46)].filter(Boolean).join(' · ').slice(0, 120),
+        prompt: body.slice(0, 1500),
+      });
+    });
+    if (!shots.length) return { shots: [], meta: null, warnings: ['没找到「镜头N」分镜行'] };
+
+    const idM = /承\s*([dD]\d+)/.exec(raw) || /([dD]\d{2,3})/.exec(raw);
+    const openSec = secs.find(s => /定场|开场|空间|场景/.test(s.title)) || secs[1] || secs[0];
+    const placeM = /^([\u4e00-\u9fa5A-Za-z0-9]{2,10}?(?:口|内|里|侧|外|边|旁|间))[，、]/.exec(((openSec || {}).text || '').split(/\r?\n/)[0] || '');
+    const place = placeM ? placeM[1] : '';
+    const aspM = /(\d{1,2})\s*[:：]\s*(\d{1,2})/.exec((secs.find(s => /画面规格|规格|画幅/.test(s.title)) || secs[0] || {}).text || '');
+    const fpsM = /(\d{2})\s*fps/i.exec(raw);
+    const totalDur = shots.reduce((a, s) => a + (s.duration || 0), 0);
+    const meta = {
+      kind: 'h3',
+      id: idM ? idM[1].toLowerCase() : '',
+      place,
+      aspect: aspM ? (aspM[1] + ':' + aspM[2]) : '',
+      total: Math.round(totalDur * 100) / 100,
+      fps: fpsM ? +fpsM[1] : null,
+      cast,
+      castAll: (() => { const u = []; shots.forEach(s => s.cast.forEach(c => { if (u.indexOf(c) < 0) u.push(c); })); return u; })(),
+      refs,
+      shotCount: shots.length,
+      globals: secs.filter(s => s.text && !sn.some(x => x.i === 0)).map(s => ({ no: s.no, title: s.title, text: s.text.slice(0, 1200) })),
+      styleLock: ((secs.find(s => /风格|画质/.test(s.title)) || {}).text || '').slice(0, 600),
+      negative: ((secs.find(s => /负面|禁止/.test(s.title)) || {}).text || '').slice(0, 900),
+      light: ((secs.find(s => /光影|灯光/.test(s.title)) || {}).text || '').slice(0, 500),
+      axis: ((secs.find(s => /轴线|空间与|站位/.test(s.title)) || {}).text || '').slice(0, 500),
+      audio: ((secs.find(s => /音频|声音/.test(s.title)) || {}).text || '').slice(0, 500),
+      ledger: ((secs.find(s => /物理|连续性|账本/.test(s.title)) || {}).text || '').slice(0, 900),
+      plot: ((secs.find(s => /剧情|目的/.test(s.title)) || {}).text || '').slice(0, 500),
+      locks: (raw.match(/【[^】]{4,200}】/g) || []).slice(0, 24),
+      srcTitle: '一行一镜（镜头N）',
+      raw,
+    };
+    if (place) shots.forEach(s => { s.place = place; });
+    return { shots, meta, warnings };
+  }
+
   /* ---------- 主解析 ---------- */
   function parse(text) {
     const raw = String(text || '').trim();
@@ -199,7 +324,9 @@
     const refs = [];
     const cast = [];
     secs.concat([{ text: raw }]).forEach(s => {
-      const re = /@\s*图\s*(\d+)\s*[＝=:：]\s*([^；;\n，]{1,20})/g;
+      /* 两种写法都认：`@图1＝周砚初` 与 `@图1 周砚初｜…`（后者只在【资产】行出现，
+         名字后面紧跟分隔符；不限分隔符就会把整行陈设描述当成人名） */
+      const re = /@\s*图\s*(\d+)\s*(?:[＝=:：]|\s)\s*([^；;\n，｜|、（(]{1,20})/g;
       let m;
       while ((m = re.exec(s.text || ''))) {
         const n = +m[1], name = m[2].trim();
@@ -207,9 +334,15 @@
       }
     });
     refs.forEach(r => {
-      const kind = PROP_RE.test(r.name) ? 'prop' : PLACE_RE.test(r.name) ? 'place' : 'person';
+      /* ⚠️ 名字必须是 2-4 个纯汉字：`@图5 倚澜坊雅阁·夜内风月楼四楼包间·…` 这种
+         一长串陈设描述、`@图6 酒具托盘`、`@图7 站位参考图` 都不是人名，
+         以前不过滤就把它们塞进 cast，搭景时会当成演员摆到桌上 */
+      const nm = r.name;
+      const looksName = /^[\u4e00-\u9fa5]{2,4}$/.test(nm) || /^[A-Za-z][A-Za-z0-9]{0,11}$/.test(nm);
+      const notPerson = PROP_RE.test(nm) || /托盘|参考|站位|陈设|包间|雅阁|风月楼|灯笼|桌布|绣墩|高背椅/.test(nm);
+      const kind = (!looksName || notPerson) ? (PLACE_RE.test(nm) || /包间|雅阁|风月楼/.test(nm) ? 'place' : 'prop') : 'person';
       r.kind = kind;
-      if (kind === 'person' && cast.indexOf(r.name) < 0) cast.push(r.name);
+      if (kind === 'person' && cast.indexOf(nm) < 0) cast.push(nm);
     });
     /* 「追兵共 4 人＝领头＋A＋B＋C」这类人数锁也认一下，但人名仍以绑定表为准 */
 
@@ -218,6 +351,13 @@
     if (!src || tcLines(src.text).length < 2) {
       const alt = secs.map(s => ({ s, n: tcLines(s.text).length })).sort((a, b) => b.n - a.n)[0];
       if (alt && alt.n >= 2) src = alt.s;
+    }
+    /* 一行一镜（「镜头1，中景，机位… 0-1.70秒 动作…」）：时间码在句中，
+       整条提示词没有 ⑩ 段也没有行首 [a–b]，走上面两条一定返回 0 镜。
+       这种情况下直接按「镜头N」行切块，规格/动作就从行内读。 */
+    if (!src || tcLines(src.text).length < 2) {
+      const sn = shotNumLines(raw);
+      if (sn.length >= 2) return parseInlineShots(raw, secs, sn, refs, cast, warnings);
     }
     if (!src || tcLines(src.text).length < 2) return { shots: [], meta: null, warnings: ['没找到 [a–b] 时间码分镜块'] };
 

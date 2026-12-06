@@ -461,8 +461,10 @@ export async function callImageAPI(api, prompt, opt = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (api.key) headers['Authorization'] = 'Bearer ' + api.key;
     const body = { model: api.model, prompt, n: 1, size };
-    /* 部分接口不认 response_format 字段，设成「不传」即可 */
-    if (api.responseFormat) body.response_format = api.responseFormat;
+    /* 部分接口不认 response_format 字段，设成「不传」即可。
+       但默认必须走 b64_json：OpenAI 兼容接口默认返回 url，而图床（COS/OSS）通常不带
+       CORS 头，浏览器里再 fetch 那个 url 必被拦 —— 「宫格图出不来」就是栽在这。 */
+    body.response_format = api.responseFormat || 'b64_json';
     if (api.extra) { try { Object.assign(body, JSON.parse(api.extra)); } catch (e) { } }
     const res = await fetch(api.url.replace(/\/+$/, '') + '/images/generations', {
       method: 'POST', headers, signal: ctrl.signal, body: JSON.stringify(body),
@@ -473,8 +475,12 @@ export async function callImageAPI(api, prompt, opt = {}) {
     }
     const d = await res.json();
     const it = ((d && (d.data || d.images)) || [])[0] || d || {};
-    if (it.b64_json) return 'data:image/png;base64,' + it.b64_json;
-    if (it.url) return await blobToDataURL(await (await fetch(it.url)).blob());
+    /* 有的接口同时回 b64_json:"" 和 url（空串＝没给），必须先判非空 */
+    if (it.b64_json && String(it.b64_json).length > 100) return 'data:image/png;base64,' + it.b64_json;
+    if (it.url) {
+      try { return await blobToDataURL(await (await fetch(it.url)).blob()); }
+      catch (e) { return it.url; }   // 图床不给 CORS → 交给 <img> 直接显示
+    }
     throw new Error('生图接口没返回图片（要 b64_json 或 url）');
   } finally { clearTimeout(timer); }
 }

@@ -2,7 +2,7 @@
  * 白日梦导演台 · 核心视图
  * 项目台 / 剧本 / 分镜板（含傻瓜模式）/ 镜头编辑器
  * ============================================================ */
-import { CAMERA_MOVES, MOVE_CATS, SHOT_SIZES, ANGLES, TRANSITIONS, PROMPT_TEMPLATES, STYLE_BANK, ACTOR_ACTIONS, STAGE_SCENES } from './data.js';
+import { CAMERA_MOVES, MOVE_CATS, SHOT_SIZES, ANGLES, TRANSITIONS, PROMPT_TEMPLATES, STYLE_BANK, ACTOR_ACTIONS, STAGE_SCENES, moveOfShot } from './data.js';
 import { localBreakdown, aiBreakdown, aiEnhancePrompt, buildPrompt, moveByKey } from './breakdown.js';
 import { WhiteModelRenderer, solveCamera, focusPointOf } from './cameraSim.js';
 import { openSceneBuilder, mnToShotScene } from './builder.js';
@@ -12,6 +12,14 @@ import { esc, el, modal, confirmDlg, toast, copyText, pickFile, fmtDur, opts } f
 
 let store;   // 由 init 注入
 export function initViewsCore(s) { store = s; }
+
+/* ★ 搭过景的镜头 cameraMove 一律是 'free'（白模只有自由机位才照 scene.cam 拍），
+   真正想表达的运镜语义存在 moveNote 里。所有显示层都必须优先读它，
+   否则分镜板会整齐地写「自由机位」，导演写好的「极缓推近」全丢了。 */
+const moveNameOf = sh => {
+  const k = (sh && (sh.moveNote || sh.cameraMove)) || 'static';
+  return (moveByKey[k] || {}).name || k;
+};
 
 /* ============================================================
  * 项目台（首页）
@@ -209,7 +217,7 @@ export function renderScript(container) {
             <div class="break-desc">${esc(s.desc)}</div>
             ${s.dialogue ? `<div class="break-dlg">💬 ${esc(s.dialogue)}</div>` : ''}
             <div class="break-tags">
-              <span class="tag">${esc(moveByKey[s.cameraMove]?.name || s.cameraMove)}</span>
+              <span class="tag">${esc(moveNameOf(s))}</span>
               <span class="tag tag-size">${esc(SHOT_SIZES.find(x => x.key === s.shotSize)?.name || '')}</span>
               <span class="tag tag-dur">${s.duration}s</span>
             </div>
@@ -430,7 +438,7 @@ export function renderStoryboard(container) {
         <td style="padding:4px 6px;white-space:nowrap">${esc(r.notes[0])}</td>
         <td style="padding:4px 6px;white-space:nowrap">${esc(r.notes[1])}</td>
         <td style="padding:4px 6px;white-space:nowrap" title="起幅 ${dist}m / 高 ${h}m">${esc(r.notes[2])}</td>
-        <td style="padding:4px 6px;white-space:nowrap">${esc(nameOfSize(r.shot.shotSize))}/${esc(nameOfAngle(r.shot.angle))}/${esc(nameOfMove(r.shot.cameraMove))}</td>
+        <td style="padding:4px 6px;white-space:nowrap">${esc(nameOfSize(r.shot.shotSize))}/${esc(nameOfAngle(r.shot.angle))}/${esc(moveNameOf(r.shot))}</td>
         <td style="padding:4px 6px"><button class="btn btn-ghost btn-sm" data-open="${r.idx - 1}">🏗 看看</button></td>
       </tr>`;
     };
@@ -468,7 +476,7 @@ export function renderStoryboard(container) {
       const body = rows.map(r => {
         const c0 = (r.mn.directorShots[0] || {}).cam || {};
         return [r.idx, r.shot.sceneKey || '', r.shot.desc || '', nameOfSize(r.shot.shotSize), nameOfAngle(r.shot.angle),
-          nameOfMove(r.shot.cameraMove), r.notes[0], r.notes[1], r.mn.directorShots.length,
+          moveNameOf(r.shot), r.notes[0], r.notes[1], r.mn.directorShots.length,
           (c0.r * Math.sin(c0.phi)).toFixed(2), (c0.ty + c0.r * Math.cos(c0.phi)).toFixed(2), r.mn.camera.fov]
           .map(cell).join(',');
       }).join('\n');
@@ -560,7 +568,7 @@ export function renderStoryboard(container) {
         : (ta.value.trim() ? '没解析到镜头' : '还没解析');
       warnEl.textContent = parsed.warnings.length ? '⚠ ' + parsed.warnings.join('；') : '';
       prev.innerHTML = parsed.shots.slice(0, 8).map((s, i) =>
-        `${i + 1}. ${esc(s.desc.slice(0, 46))}${s.dialogue ? ' ｜💬 ' + esc(s.dialogue.slice(0, 18)) : ''} · ${s.duration}s · ${esc(nameOfSize(s.shotSize))} · ${esc(nameOfMove(s.cameraMove))}`
+        `${i + 1}. ${esc(s.desc.slice(0, 46))}${s.dialogue ? ' ｜💬 ' + esc(s.dialogue.slice(0, 18)) : ''} · ${s.duration}s · ${esc(nameOfSize(s.shotSize))} · ${esc(moveNameOf(s))}`
       ).join('\n') + (n > 8 ? `\n… 还有 ${n - 8} 镜` : '');
       refreshMode();
     };
@@ -660,6 +668,9 @@ export function renderStoryboard(container) {
         if (!ids.length) { toast('先勾选镜头', 'warn'); return; }
         const v = readVal();
         if (v == null) return;
+        /* 批量改字段前先拍整板快照，否则撤销栈是空的，
+           用户点「撤销」会把整板镜头清空（_shotUndo 为 null 时 undoRemoveShots 拿不到快照） */
+        store.boardUndo(labelOf(v), '↩️');
         const n = store.patchShots(ids, patchOf(v));
         toast(`已把 ${n} 镜${labelOf(v)}`, 'ok');
       };
@@ -703,7 +714,8 @@ export function renderStoryboard(container) {
       return;
     }
     p.shots.forEach((s, i) => {
-      const mv = moveByKey[s.cameraMove] || moveByKey.static;
+      /* 运镜名走 moveOfShot：搭过景的镜头 cameraMove 是 'free'，语义在 moveNote 里 */
+      const mv = moveOfShot(s);
       const hasBuilt = !!(s.scene && Array.isArray(s.scene.objects) && s.scene.objects.length);
       /* 台词配速体检：中文 ≈5 字/秒，台词在镜头时长里念不完就亮黄灯 */
       const speakLen = String(s.dialogue || '').replace(/[，。！？、…；：,.!?~\s"'“”‘’「」『』（）()【】\-—]/g, '').length;
@@ -994,7 +1006,7 @@ export function openShotEditor(shot, idx) {
         <div class="form-row"><label>画面描述</label><textarea id="edDesc" class="input" rows="3" placeholder="谁、在哪、做什么，越具体越好">${esc(shot.desc)}</textarea></div>
         <div class="form-row"><label>台词 / 字幕</label><input id="edDlg" class="input" value="${esc(shot.dialogue)}" placeholder="无台词可留空"></div>
         <div class="editor-3col">
-          <div class="form-row"><label>运镜</label><select id="edMove" class="input">${opts(CAMERA_MOVES, shot.cameraMove, m2 => m2.name, m2 => m2.cat)}</select></div>
+          <div class="form-row"><label>运镜</label><select id="edMove" class="input">${opts(CAMERA_MOVES, shot.moveNote || shot.cameraMove, m2 => m2.name, m2 => m2.cat)}</select></div>
           <div class="form-row"><label>景别</label><select id="edSize" class="input">${opts(SHOT_SIZES, shot.shotSize)}</select></div>
           <div class="form-row"><label>角度</label><select id="edAngle" class="input">${opts(ANGLES, shot.angle)}</select></div>
         </div>
@@ -1147,7 +1159,7 @@ export function openShotEditor(shot, idx) {
     if (!prev) { toast('这是第一镜，没有上一镜可沿用', 'warn'); return; }
     const s2 = store.active.shots.find(x => x.id === shot.id);
     ['cameraMove', 'shotSize', 'angle', 'aimY', 'camH', 'moveSpeed', 'scene'].forEach(k => { shot[k] = s2[k]; });
-    m.body.querySelector('#edMove').value = shot.cameraMove;
+    m.body.querySelector('#edMove').value = shot.moveNote || shot.cameraMove;
     m.body.querySelector('#edSize').value = shot.shotSize;
     m.body.querySelector('#edAngle').value = shot.angle;
     m.body.querySelector('#edSpeed').value = shot.moveSpeed || 'std';
@@ -1259,7 +1271,12 @@ export function openShotEditor(shot, idx) {
     return {
       desc: m.body.querySelector('#edDesc').value.trim(),
       dialogue: m.body.querySelector('#edDlg').value.trim(),
-      cameraMove: m.body.querySelector('#edMove').value,
+      /* 选了运镜：语义永远写进 moveNote（分镜板/字幕带读它）。
+         搭过景的镜头 cameraMove 必须继续留在 'free' —— 白模只有自由机位才照 scene.cam 拍，
+         改回推/拉/摇就会退回绕原点的固定预设，明明搭好的景一下子拍成空镜。
+         运镜运动本身由 scene.camPath 承担，所以「改运镜」照样能让画面动起来。 */
+      cameraMove: shot.mnState && shot.mnState.directorShots ? 'free' : m.body.querySelector('#edMove').value,
+      moveNote: m.body.querySelector('#edMove').value,
       shotSize: m.body.querySelector('#edSize').value,
       angle: m.body.querySelector('#edAngle').value,
       aimY: aimV === 'auto' ? null : +aimV,

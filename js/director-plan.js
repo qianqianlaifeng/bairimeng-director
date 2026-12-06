@@ -1,0 +1,609 @@
+/* ============================================================
+ * 白日梦导演台 · 导演台拆解器（v1.26.0）
+ * ------------------------------------------------------------
+ * 一句话：把「剧本 / 视频提示词」拆成「镜头表 + 一套真正的三维布景」。
+ *
+ * 老版本的两处硬伤（这就是「AI 智能导演台不会拆场景道具人物站位和走位」的根因）：
+ *   1) 提示词只要了镜头（desc/duration/景别/角度/走位线），**没有要求模型输出空间结构**——
+ *      没有房间、没有家具、没有「谁坐哪、谁站谁身后、门开在哪个方向」，模型自然也不给。
+ *   2) 搭景层（auto-build.js）只会按「客厅/卧室/街道」关键词套一张写死的房型，
+ *      人物按人数傻瓜式左右排开，全都叫「人物」——四个人长得一样、站位全错、走位线为零。
+ *
+ * 现在的流程：
+ *   planByAI  → AI 一次返回 { shots, room, table, door, camera, cast:[{name,at}], style… }
+ *             → space-parse.js 把 cast 的「at」锚点解析成真实坐标（含门到桌沿的走位线）
+ *             → buildSceneFromPlan 落成导演台原生 mnState（房间/墙/门洞/家具/人物/机位）
+ *             → applyPlan 写进镜头（每镜都带同一套空间 + 自己的机位）
+ *
+ * 克隆规则：AI 没给出空间结构时，用 castFromText + 原文方位词做本地解析，绝不落回「客厅模板」。
+ * ============================================================ */
+import { callAI, sizeByKey, moveByKey, angleByKey } from './breakdown.js';
+import { mnToShotScene } from './builder.js';
+import { planShot, planProject, SIZE_CAM, camFromEye, camToAz } from './auto-build.js';
+import { parseSpace, castFromText, propCenter } from './space-parse.js';
+
+/* ---------------- 一、去噪（保留全局设定，但不再污染每一镜） ---------------- */
+/* 视频提示词里「不是画面」的部分：风格锁 / 负向 / 音轨 / 分辨率 / 水印。
+   以前用 GLOBAL_HINTS 整行吞掉，结果【风格锁定】这种一整段风格说明也进了 style，
+   再被拼进每一镜的 prompt，越滚越长。 */
+const NOISE_LINE = [
+  { key: 'negative', re: /(?:负向|不要|禁止|避免|无水印|无logo|不要字幕|不要出现|避免生成)/ },
+  { key: 'audio', re: /(?:音效|BGM|配乐|旁白|声音层|环境底噪|声轨|音轨)/ },
+];
+export function denoise(text) {
+  const raw = String(text || '');
+  const out = { style: '', negative: '', audio: '', removed: [], clean: raw };
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) { kept.push(line); continue; }
+    /* 镜头行（带「镜头N」或时间码 [a-b]）永远保留，哪怕里面提到音效 */
+    const isShot = /^镜头\s*\d+|^\s*\d{1,2}[.、]|\[\d+(\.\d+)?\s*[-–~—]/.test(t);
+    if (!isShot && /^【[^】]*(风格|声音|负向|音效|资产|全局锚点|站位基准)[^】]*】/.test(t)) {
+      /* 整段是全局设定 → 归档，不进镜头正文 */
+      if (/负向|不要|禁止|避免/.test(t)) out.negative = out.negative ? out.negative + '；' + t : t;
+      else if (/声音层|音效|BGM|配乐/.test(t) && !/风格/.test(t)) out.audio = out.audio ? out.audio + '；' + t : t;
+      else out.style = out.style ? out.style + '\n' + t : t;
+      out.removed.push(t.length > 40 ? t.slice(0, 40) + '…' : t);
+      continue;
+    }
+    if (!isShot) {
+      const hit = NOISE_LINE.find(r => r.re.test(t) && !/画面|人物|光线|构图/.test(t));
+      if (hit) {
+        out.removed.push(t.length > 40 ? t.slice(0, 40) + '…' : t);
+        continue;
+      }
+    }
+    kept.push(line);
+  }
+  out.clean = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return out;
+}
+
+/* ---------------- 二、时间码 / 镜头块解析（不依赖 AI 也能拆） ---------------- */
+const SIZE_WORDS = [
+  [/大远景|极远|航拍/, 'ELS'], [/远景|全景|定场|建立镜头|环境镜/, 'LS'],
+  [/中近景|胸以上/, 'MCU'], [/中景|半身|膝以上|四人同框|双人/, 'MS'],
+  [/特写|大特写|细节/, 'ECU'], [/近景|肩以上|脸部/, 'CU'],
+];
+const MOVE_WORDS = [
+  [/极缓推近|缓推|推近|推镜头/, 'slowPush'], [/拉远|后拉|拉镜头/, 'slowPull'],
+  [/摇向|摇镜|摇到|横摇/, 'panRight'], [/横移|平移/, 'truckRight'],
+  [/跟拍|跟随/, 'trackSide'], [/环绕|绕拍/, 'orbitLeft'],
+  [/升降|升起/, 'craneUp'], [/手持/, 'handheld'], [/固定|静止/, 'static'],
+];
+const ANGLE_WORDS = [
+  [/略仰|仰拍|低机位/, 'low'], [/略俯|俯拍|高机位/, 'high'], [/鸟瞰|顶视/, 'bird'],
+  [/过肩|越肩|过.{0,3}肩/, 'ots'], [/斜角|dutch/, 'dutch'], [/平视|齐眼|平拍/, 'eye'],
+];
+function pickBy(list, t, dft) { for (const [re, k] of list) if (re.test(t)) return k; return dft; }
+
+/** 「镜头1，中景，机位坐姿齐眼、固定后极缓推近，四人同框。0-1.70秒 ……」→ 镜头对象 */
+export function parseShotBlocks(text) {
+  const s = String(text || '');
+  /* 按「镜头N」切开；没有就按空行切 */
+  let chunks = s.split(/(?=^镜头\s*\d+)/m).map(x => x.trim()).filter(Boolean);
+  if (chunks.length <= 1) chunks = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  const shots = [];
+  chunks.forEach((ch, i) => {
+    if (!/^(镜头\s*\d+|第\s*\d+\s*镜)/.test(ch) && chunks.length > 1) return;
+    /* 去掉帧头「镜头1，」 */
+    const body = ch.replace(/^镜头\s*\d+\s*[，,、]?/, '').trim();
+    if (body.length < 6) return;
+    /* 时长：优先 [a–b] / a-b 秒 / 「12 字，约 3.2 秒」 */
+    let dur = null;
+    const tc = body.match(/(\d+(?:\.\d+)?)\s*[-–~—]\s*(\d+(?:\.\d+)?)\s*秒/);
+    if (tc) dur = Math.max(0.5, +tc[2] - +tc[1]);
+    if (!dur) {
+      const m2 = body.match(/约?\s*(\d+(?:\.\d+)?)\s*秒/);
+      if (m2) dur = +m2[1];
+    }
+    /* 台词：全部「…」里的内容 */
+    const dlg = (body.match(/[「“]([^」”]+)[」”]/g) || []).map(x => x.slice(1, -1)).join(' ');
+    /* 画面：去掉音效 <…> 与台词，留动作描述 */
+    const desc = body
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/[「“][^」”]+[」”]/g, ' ')
+      .replace(/【[^】]+】/g, ' ')
+      .replace(/留足音轨播完[^；;。]*[；;。]?/g, ' ')
+      .replace(/\d+(?:\.\d+)?\s*[-–~—]\s*\d+(?:\.\d+)?\s*秒/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const head = body.slice(0, 40);
+    const shot = {
+      desc: desc.slice(0, 220),
+      dialogue: dlg,
+      duration: Math.round(Math.min(15, Math.max(0.8, dur || (1.2 + desc.length / 46))) * 100) / 100,
+      shotSize: pickBy(SIZE_WORDS, head + ' ' + desc.slice(0, 30), 'MS'),
+      angle: pickBy(ANGLE_WORDS, head + ' ' + desc, 'eye'),
+      cameraMove: pickBy(MOVE_WORDS, head + ' ' + desc.slice(0, 40), 'static'),
+      sceneKey: '',
+      title: '',
+    };
+    /* 环境音效单独存，别当台词 */
+    const sfx = (body.match(/<([^>]*)>/g) || []).map(x => x.slice(1, -1)).join('；');
+    if (sfx) shot.sfx = sfx.slice(0, 80);
+    shots.push(shot);
+  });
+  return shots;
+}
+
+/* ---------------- 三、AI 规划（镜头 + 空间一把出） ---------------- */
+const PLAN_SYS = `你是电影分镜导演兼美术指导。把用户给的剧本/视频提示词，拆成「可以直接开拍的镜头表」，同时给出「这一场戏真实的三维空间结构」。
+只输出 JSON，不要解释，不要 markdown 代码块。格式：
+{
+ "title":"片名",
+ "style":"全片统一视觉风格（40字内）",
+ "negative":"全片统一负向词（40字内）",
+ "scene":{
+   "room":"这是什么空间：写清建筑类型与陈设（如「中式木构包间夜内，风月楼四楼雅阁，居中漆红圆桌、五只绣墩、主位高背椅、格窗绢帘、纸灯笼」），不要写感受，只写能摆出来的东西",
+   "table":"桌子形态与位置（如「圆桌居中」/「长桌靠窗」/「无桌」）",
+   "door":"门在哪个方向（如「右侧门洞」「左侧门口」/「无门」）",
+   "camera":"默认机位（如「坐姿齐眼高度，正对主位」/「站姿齐眼，略仰」）",
+   "cast":[{"name":"人物名","at":"他/她在空间里的位置与朝向（如「坐主位高背椅，面朝圆桌」「立于周砚初右肩后方半步，蒙面低头」「从右侧门口走入后停在圆桌边」「坐周砚初左手侧绣墩」）"}]
+ },
+ "shots":[
+  {"desc":"谁在哪里做什么（20-50字，具体动作，不要空话）","dialogue":"台词，可空字符串",
+   "duration":3.5,"shotSize":"ELS|LS|MS|MCU|CU|ECU","angle":"eye|low|high|bird|ots|dutch",
+   "cameraMove":"static|slowPush|slowPull|truckLeft|truckRight|trackSide|orbitLeft|craneUp|handheld|whip",
+   "sceneKey":"S1","space":"画面内空间关系（谁在左谁在右、前后层次、朝向，30字内）",
+   "action":"这一镜人物具体动作与情绪（20字内）","angleNote":"景别/角度/机位方位/运镜（20字内）",
+   "prompt":"给生图模型用的画面提示词（60字内，含景别与光线）"}
+ ],
+ "grid":"1x2|2x2|3x2|3x3|4x4|auto"
+}
+规则：
+1. 原文里所有「不是画面」的信息（风格锁、色卡、负向词、音轨说明、分辨率、水印、平台参数、帧率）都不进镜头 desc。
+2. 人物：只收真正出场的角色，name 必须与原文一致（剧本里叫「周砚初」就写「周砚初」，不要写成「男主」）；at 要具体到「坐/立在哪个家具旁边、朝哪」，能从原文读出相对位置就读出来。
+3. 空间：room / table / door 必须能从原文读出来。原文写「圆桌」就不要写「长桌」；原文写「高背椅贴北墙」就把主位定在北侧。没有明确信息就留空字符串，不要编造。
+4. 镜头数按剧情：一句话 2-4 镜，一段戏 5-9 镜，长剧本 10-16 镜。原文如果已经写好了逐镜（「镜头1…镜头2…」），**必须一镜对一镜照拆，不要合并也不要增加**，并保留每镜的原文时间码对应时长。
+5. 每镜都要有明确景别/角度/运镜；相邻镜不要连续同款运镜；不许同一镜同时出现两个互相矛盾的机位。
+6. 台词按时间归到对应镜，没台词就空字符串；画外音(OS/VO)、音效不要塞进 dialogue。
+7. sceneKey 相同的镜属于同一场/同一节拍（同一空间），宫格会排在同一页。
+8. 只使用上面列出的合法枚举值。`;
+
+/** AI 拆解 → { shots, space, style, negative, beats, grid, mode:'ai' } */
+export async function planByAI(text, settings, opts = {}) {
+  const d = denoise(text);
+  const assetText = (opts.assets || []).length
+    ? '\n【已知资产（人物/场景/道具的长相与配色以这些为准）】\n' + opts.assets.map(a => `- ${a.name}（${a.type}）：${a.look}`).join('\n')
+    : '';
+  const messages = [
+    { role: 'system', content: PLAN_SYS },
+    {
+      role: 'user', content:
+        `【已剥离的全局设定（只作为统一风格，不要重复塞进每一镜）】\n风格：${d.style || '无'}\n负向：${d.negative || '无'}\n声音：${d.audio || '无'}` +
+        assetText + `\n\n【要拍的内容】\n${d.clean || text}` +
+        (opts.note ? `\n\n【导演额外要求】\n${opts.note}` : ''),
+    },
+  ];
+  const raw = await callAI(settings, messages, { temperature: 0.5, json: true });
+  const o = parseJSON(raw);
+  const shots = (Array.isArray(o.shots) ? o.shots : []).slice(0, 30).map((s, i) => ({
+    desc: String(s.desc || s.action || '').trim(),
+    dialogue: String(s.dialogue || '').trim(),
+    duration: Math.max(0.6, Math.min(20, +s.duration || 3)),
+    shotSize: pick(s.shotSize, sizeByKey, 'MS'),
+    angle: pick(s.angle, angleByKey, 'eye'),
+    cameraMove: pick(s.cameraMove, moveByKey, 'static'),
+    sceneKey: String(s.sceneKey || '').trim(),
+    space: String(s.space || '').trim(),
+    action: String(s.action || '').trim(),
+    angleNote: String(s.angleNote || '').trim(),
+    prompt: String(s.prompt || '').trim(),
+  }));
+  if (!shots.length) throw new Error('AI 没拆出镜头');
+  const sc = (o.scene && typeof o.scene === 'object') ? o.scene : {};
+  const cast = (Array.isArray(sc.cast) ? sc.cast : [])
+    .filter(c => c && c.name)
+    .map(c => ({ name: String(c.name).slice(0, 8), at: String(c.at || '').slice(0, 120) }));
+  return {
+    mode: 'ai', title: o.title || '未命名短片',
+    style: [d.style, o.style].filter(Boolean).join('；').slice(0, 240),
+    negative: [d.negative, o.negative].filter(Boolean).join('；').slice(0, 200),
+    audio: d.audio || '', removed: d.removed, clean: d.clean,
+    shots,
+    space: { room: String(sc.room || ''), table: String(sc.table || ''), door: String(sc.door || ''), camera: String(sc.camera || ''), cast },
+    beats: (Array.isArray(o.beats) && o.beats.length) ? o.beats : beatsOf(shots),
+    grid: o.grid || null, assets: opts.assets || [],
+  };
+}
+
+/** 本地规划（不联网）：按「镜头N」切块 + 本地空间解析。这是「不配接口也能搭出景和走位」的那条路。 */
+export function planByLocal(text, opts = {}) {
+  const d = denoise(text);
+  let shots = parseShotBlocks(d.clean);
+  if (!shots.length) shots = parseShotBlocks(text);
+  if (!shots.length) {
+    /* 最后兜底：按句号切，一句一镜 */
+    const sents = String(d.clean || text).split(/[。！？!?\n]/).map(x => x.trim()).filter(x => x.length > 4);
+    shots = sents.slice(0, 16).map((s, i) => ({
+      desc: s.slice(0, 200), dialogue: '', duration: Math.min(8, Math.max(1.5, 1.2 + s.length / 22)),
+      shotSize: pickBy(SIZE_WORDS, s, i === 0 ? 'LS' : 'MS'), angle: pickBy(ANGLE_WORDS, s, 'eye'),
+      cameraMove: pickBy(MOVE_WORDS, s, i % 3 === 0 ? 'slowPush' : 'static'), sceneKey: 'S1',
+    }));
+  }
+  shots.forEach(s => {
+    s.sceneKey = s.sceneKey || 'S1';
+    s.angleNote = s.angleNote || [
+      (sizeByKey[s.shotSize] || {}).name, (angleByKey[s.angle] || {}).name, (moveByKey[s.cameraMove] || {}).name,
+    ].filter(Boolean).join(' / ');
+  });
+  const cast = castFromText(text);
+  /* 本地从「全局锚点 / 站位基准」段里读空间描述 */
+  const anchor = (String(text).split(/【全局锚点】/)[1] || '').split(/【[^】]+】/)[0];
+  const stand = (String(text).split(/【站位基准/)[1] || '').split(/【[^】]+】/)[0];
+  const assetLine = (String(text).split(/【资产】/)[1] || '').split(/【[^】]+】/)[0];
+  return {
+    mode: 'local', title: '未命名短片',
+    style: d.style, negative: d.negative, audio: d.audio, removed: d.removed, clean: d.clean,
+    shots, beats: beatsOf(shots), grid: null, assets: opts.assets || [],
+    space: {
+      room: (assetLine || '') + ' ' + (anchor || ''),
+      table: /圆桌/.test(text) ? '圆桌居中' : /长桌/.test(text) ? '长桌' : '',
+      door: /门洞|门口|推门|走入/.test(text) ? (/右/.test(text) ? '右侧门洞' : '左侧门口') : '',
+      camera: /坐姿齐眼/.test(stand + anchor) ? '坐姿齐眼' : '站姿齐眼',
+      cast: cast.map(c => ({ name: c.name, at: '' }))
+        .map(c => {
+          /* 从锚点段里找这个人的句子 */
+          const seg = (anchor + ' ' + stand).split(/[，。；、—]/).find(x => x.indexOf(c.name) >= 0) || '';
+          return { name: c.name, at: seg };
+        }),
+    },
+  };
+}
+
+/* ---------------- 四、命中点 / 落景 ---------------- */
+const pick = (v, table, fallback) => (v && table[String(v)]) ? String(v) : fallback;
+function parseJSON(raw) {
+  let t = String(raw || '').trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a >= 0 && b > a) t = t.slice(a, b + 1);
+  try { return JSON.parse(t); } catch (e) {
+    try { return JSON.parse(t.replace(/,\s*([}\]])/g, '$1').replace(/[\u201c\u201d]/g, '"')); }
+    catch (e2) { throw new Error('AI 回的不是 JSON：' + t.slice(0, 100)); }
+  }
+}
+export function beatsOf(shots) {
+  const beats = [];
+  let cur = null;
+  shots.forEach(s => {
+    const k = String(s.sceneKey || '').trim();
+    if (!cur || (k && k !== cur.sceneKey)) { cur = { sceneKey: k || 'S1', name: k || '段落', from: beats.length, count: 0 }; beats.push(cur); }
+    cur.count++;
+  });
+  return beats;
+}
+
+/* 人物配色：同一个名字全片同色，预演里一眼认得出谁是谁 */
+const PALETTE = ['#2e7cf6', '#e2574c', '#2fa36b', '#e0a13a', '#8a5cd6', '#1fa8a0', '#d06a2a', '#5a6ac0'];
+function colorOf(name) {
+  let h = 0; const s = String(name || '?');
+  for (let i = 0; i < s.length; i++) h = (h * 131 + s.charCodeAt(i)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+
+/**
+ * 把「解析好的空间」直接换成导演台原生 mnState。
+ * 每镜只换机位，房间/家具/人物一律复用同一份 —— 这就是「整场空间完全一致」。
+ */
+export function buildSceneFromPlan(space, shot, opts = {}) {
+  const aspect = opts.aspect || '16:9';
+  const room = space.room;
+  const persons = (space.persons || []).map((p, i) => ({
+    id: 'a' + i, name: p.name, x: p.x, y: p.y, rot: p.rot,
+    color: colorOf(p.name), pose: p.pose || '站立', face: 1, faceDir: 0, jump: 0, hidden: false,
+    ...(p.seatH != null ? { sitH: p.seatH, sitOn: null } : {}),
+    ...(p.path && p.path.length >= 2 ? { path: p.path, speed: 1.1 } : {}),
+  }));
+  const props = (space.props || []).map(p => {
+    const c = propCenter(p);
+    return {
+      id: p.id, name: p.name, kind: p.kind, x: p.x, y: p.y, w: p.w, d: p.d, h: p.h,
+      rot: p.rot, color: '', hidden: false,
+    };
+  });
+  const lights = (space.props || []).filter(p => p.__lamp).map((p, i) => ({
+    id: 'l' + i, name: '纸灯笼', x: propCenter(p).x, y: propCenter(p).y, color: '#ffd9a0', hidden: false,
+  }));
+
+  /* 机位：按这个镜的景别/角度/运镜，从「默认机位」往前推/拉/摇 */
+  const cam = space.camera || { x: room.x + room.w / 2, y: room.y + room.d - 0.8, h: 1.55, aim: 1.4 };
+  const subj = pickSubject(persons, shot);
+  const tx = subj ? subj.x : room.x + room.w / 2;
+  const tz = subj ? subj.y : room.y + room.d * 0.45;
+  /* 坐下的人视点要降下去（齐眼高度 - 坐姿落差），否则中景会拍到头顶。
+     ⚠ 只降「看向高度」和「机位高度」的各一半：坐姿人物眼高 ≈ 1.15m，
+     以前拿 cam.h（1.5）直接减 0.42 会掉到 0.64m，等于蹲在地上仰拍桌底。 */
+  const seatShift = (subj && subj.__seat) ? -0.42 : 0;
+  const subjName = (subj && subj.name) ? subj.name : "全场中心";
+  const sz = SIZE_CAM[shot && shot.shotSize] || SIZE_CAM.MS;
+  const dist0 = sz.dist;
+  /* 景别自带机位高度与瞄准高度 —— 别再用 space.camera.h（那是默认机位，不是这一镜的） */
+  const baseH = sz.h;
+  const baseAim = sz.aim + (seatShift ? seatShift * 0.55 : 0);
+  const move = (moveByKey[shot && shot.cameraMove] || {}).key || 'static';
+  const toCam = (distMul, dx, hAdd) => {
+    /* ⚠ 机位退出的方向不能用「主体 → 默认机位」直线：默认机位在房间近端（机位侧）没错，
+       但主体如果正好站在近端（柳寒就在门边桌沿），这条线几乎是朝房间外退的 →
+       相机被推到墙外，画面变成「一片空场」。改成**从房间中心指向主体的反方向**退，
+       即「站在观众那一侧」：vx,vz = (cx - tx, cz - tz) 归一化，永远朝房间内侧开拍。 */
+    const cx = room.x + room.w / 2, cz = room.y + room.d / 2;
+    let vx = cx - tx, vy = cz - tz;
+    if (Math.hypot(vx, vy) < 0.05) { vx = 0; vy = 1; }       // 主角就在房间正中 → 默认从近端拍
+    const L = Math.hypot(vx, vy) || 1; vx /= L; vy /= L;
+    const d = dist0 * (distMul || 1);
+    let ex = tx + vx * d, ey = tz + vy * d;
+    if (dx) { ex += -vy * dx * d; ey += vx * dx * d; }
+    const ang = pickBy(ANGLE_WORDS, String((shot && shot.angleNote) || '') + ' ' + (shot && shot.angle || ''), shot && shot.angle || 'eye');
+    let h = baseH + (hAdd || 0);
+    if (ang === 'low') h = Math.min(h, 1.02);
+    if (ang === 'high') h = Math.max(h, 2.35);
+    if (ang === 'bird') h = 3.6;
+    return { eye: [ex, h, ey], tgt: [tx, baseAim, tz] };
+  };
+  const PTS = {
+    slowPush: [toCam(1.8), toCam(1)], slowPull: [toCam(1), toCam(1.9)],
+    truckLeft: [toCam(1, -0.5), toCam(1, 0.5)], truckRight: [toCam(1, 0.5), toCam(1, -0.5)],
+    trackSide: [toCam(1.15, -0.4), toCam(1.15, 0.4)],
+    orbitLeft: [toCam(1.2, -0.35), toCam(1.2, 0.35)], craneUp: [toCam(1), toCam(1.2, 0, 1.6)],
+  };
+  const pts = PTS[move] || [toCam(1)];
+  const cams = pts.map(p => camFromEye(p.eye, p.tgt));
+  /* whiteCam 要的是「白模机位」字段（az/dist/h/fov/tx/ty/tz），不是轨道相机 —— 换算错了预演会看不见人 */
+  const whiteCam = camToAz(cams[0]);
+  whiteCam.fov = 30;
+  /* ★ 关键：把导演台算好的机位做成白模能吃的 camPath。
+     白模的「固定机位 / 推 / 拉 / 摇」全是绕世界原点的固定预设，根本不看 scene.cam ——
+     搭好的景一进预演就变成「对着原点拍一张」，人物站房间另一侧就整幅出画，
+     用户看到的永远是一张差不多的空镜。只有运镜 = 自由机位(free) 时白模才照 scene.cam 拍。
+     所以这里**一律输出 camPath**：
+       · 运镜固定 → 2 个相同关键帧（等价定点，但机位是真的）
+       · 有运镜   → 起幅 / 落幅 两个关键帧，由白模在 free 分支里插值
+     —— 以前的写法只在「起幅≠落幅」时才给 camPath，于是 11 个定点镜头全退回原点预设。 */
+  const camPath = (cams.length >= 2 ? cams : [cams[0], cams[0]]).map((c, i, arr) => {
+    const z = camToAz(c);
+    return { t: arr.length > 1 ? i / (arr.length - 1) : 1, az: z.az, dist: z.dist, h: z.h, fov: z.fov || 30, ty: z.ty };
+  });
+  whiteCam.camPath = camPath;
+  whiteCam.az = camPath[0].az; whiteCam.dist = camPath[0].dist; whiteCam.h = camPath[0].h;
+  /* eye 只用来给界面显示机位落点，别交给渲染器 */
+  const eyeOf = p => ({ x: +p[0].toFixed(2), y: +p[1].toFixed(2), z: +p[2].toFixed(2) });
+  const camDbg = cams.map((c, i) => ({ name: cams.length > 1 ? (i ? '落幅' : '起幅') : '机位', cam: c, eye: eyeOf(pts[i].eye), tgt: pts[i].tgt }));
+  const st = {
+    format: 'aistudio-director', version: 1, updatedAt: Date.now(),
+    scene: {
+      title: (space.roomKind && space.roomKind.name) || '场景',
+      rooms: [{ id: 'r1', name: space.roomKind ? space.roomKind.name : '房间', x: room.x, y: room.y, w: room.w, d: room.d, h: room.h || 3.2, color: '' }],
+      walls: (space.walls || []).map((w, i) => ({ id: 'w' + i, name: w.name || '', x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2, h: w.h || 2.8, holes: w.holes || [] })),
+      props, persons, lights, ground: { color: '#ffffff', grid: true },
+    },
+    view: { mode: '3d', material: 'original', zoom: 1, x: 0, y: 0, grid: true, floorColor: true },
+    sun: { on: true, dir: 300, alt: 20 },
+    camera: { size: aspect, frame: false, cutaway: true, ceil: true, fov: 30 },
+    directorShots: cams.map((c, i) => ({ name: (cams.length > 1 ? (i ? '落幅' : '起幅') : '机位'), cam: c })),
+    project: null, cuttingDesk: null, cameraPath: null, editorPreferences: {},
+    autoBuild: { people: persons.map(p => p.name), move, space: 'parsed', subject: subjName },
+    spaceInfo: { room: space.hint || '', table: space.table ? space.table.name : '', door: (space.doors && space.doors[0]) ? space.doors[0].side : null },
+  };
+  return { mnState: st, whiteCam, persons, camDbg };
+}
+
+/**
+ * 这一镜画面主体是谁 —— 决定机位往哪站。
+ * 判据优先级（越靠前越权威）：
+ *   ① 镜头首行点名的主体：「柳寒单人中近景」「周砚初中景」「过姜扬肩中景」→ 就是这个人
+ *      —— 剧本首行几乎一定写了主体，比任何统计都准；
+ *   ② 全景/远景（LS/ELS）+ 「四人同框」→ 全场中心（拍集体）
+ *   ③ 两人点名且没有明确单人 → 两人中点
+ *   ④ 兜底：desc 里第一个被点名的人
+ * 旧逻辑只认 ④，于是「镜头1 柳寒走入…周谢姜在景」机位一头扎到门口贴着柳寒。
+ */
+function pickSubject(persons, shot) {
+  const live = (persons || []).filter(p => p && !p.hidden);
+  if (!live.length) return null;
+  const desc = String((shot && shot.desc) || '');
+  const note = String((shot && shot.angleNote) || '');
+  const text = desc + ' ' + String((shot && shot.action) || '');
+  const size = String((shot && shot.shotSize) || 'MS');
+  const groupWord = /四人同框|众人|全员|全场|大家|众人在景|四人/.test(note + ' ' + desc);
+
+  /* ① 首行/机位说明里点名的「单人」主体：X + 景别 或 X + 单人 */
+  const head = note + ' ' + desc.slice(0, 20);
+  for (const p of live) {
+    const re = new RegExp(escapeRe(p.name) + '\\s*单?人?\\s*(?:中近景|中景|近景|特写|全景|远景|大特写|半身)');
+    if (re.test(head) && !groupWord) return p;
+  }
+  /* 「过X肩」→ 机位贴 X 肩上，主体仍是主面朝镜头那位；先按整句里的双人处理 */
+  if (size === 'LS' || size === 'ELS') return centerOf(live);
+  if (groupWord) return centerOf(live);
+
+  const named = live.filter(p => text.indexOf(p.name) >= 0);
+  if (named.length >= 2) {
+    const two = named.slice(0, 2);
+    return { x: (two[0].x + two[1].x) / 2, y: (two[0].y + two[1].y) / 2, __seat: two.some(p => p.pose === '坐下') };
+  }
+  const one = named[0] || live[0];
+  return one;
+}
+function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function centerOf(list) {
+  const x = list.reduce((a, p) => a + (+p.x || 0), 0) / list.length;
+  const y = list.reduce((a, p) => a + (+p.y || 0), 0) / list.length;
+  return { x, y, __seat: list.every(p => p.pose === '坐下') };
+}
+
+/* ---------------- 五、落地到分镜板 ---------------- */
+/** 写镜头 + 搭景。返回 { n, built, removed, beats, persons, room } */
+export function applyPlan(store, plan, opts = {}) {
+  const p = store.active;
+  if (!p) throw new Error('先到项目台打开一个项目');
+  const replace = !!opts.replace;
+  /* ① 空间只解析一次，整场共用 */
+  const space = parseSpace(plan.space || {}, { text: plan.clean || '', aspect: p.aspect });
+  /* ② 写镜头 */
+  const shots = plan.shots.map(s => ({
+    desc: s.desc, dialogue: s.dialogue, duration: s.duration,
+    shotSize: s.shotSize, angle: s.angle, cameraMove: s.cameraMove,
+    sceneKey: s.sceneKey || 'S1', note: s.angleNote || '',
+    prompt: s.prompt || imagePromptFor(s, plan),
+    space: s.space || '', action: s.action || '', angleNote: s.angleNote || '',
+    cast: (space.persons || []).map(x => x.name).filter(n => (s.desc + s.dialogue || '').indexOf(n) >= 0),
+    title: '',
+  }));
+  store.boardUndo && store.boardUndo('AI 导演台生成 ' + shots.length + ' 镜', '🤖');
+  const n = store.importShots(shots, { replace });
+  const proj = store.active;
+  if (plan.style || plan.negative) {
+    store.updateProject(proj.id, {
+      brief: [plan.style && ('风格：' + plan.style), plan.negative && ('负向：' + plan.negative)].filter(Boolean).join('\n'),
+    });
+  }
+  /* ③ 每镜都套同一套空间，只换机位 */
+  let built = 0;
+  if (opts.buildScenes) {
+    const fresh = proj.shots.slice(-n);
+    const patches = [];
+    for (let i = 0; i < fresh.length; i++) {
+      const sh = fresh[i];
+      const k = shots[i];
+      try {
+        const r = buildSceneFromPlan(space, k, { aspect: proj.aspect });
+        /* ⚠ 不能用 r.whiteCam 覆盖白模 cam：mnToShotScene 已经把整份场景平移到以原点为中心，
+           并同步算好了 cam.tx/tz。直接盖回去等于把机位目标挪回未平移坐标，
+           差一整个房间中心 —— 画面上就是「四个人全在画外」。这里只补 camPath（同样要平移）。 */
+        const white = mnToShotScene(r.mnState);
+        const ctr = white.center || { x: 0, z: 0 };
+        const camPath = (r.whiteCam.camPath || []).map(k => Object.assign({}, k, {
+          az: k.az, dist: k.dist, h: k.h, fov: k.fov, ty: k.ty,
+        }));
+        white.camPath = camPath.length >= 2 ? camPath : null;
+        patches.push({
+          id: sh.id, patch: {
+            scene: white, mnState: r.mnState, autoBuiltAt: Date.now(),
+            cameraMove: 'free',
+            /* 运镜语义单独留一份：镜头表 / 宫格字幕带还要显示「极缓推近」这种中文 */
+            moveNote: k.cameraMove || 'static',
+            space: k.space, action: k.action, angleNote: k.angleNote,
+            aimY: r.whiteCam.ty, camH: r.whiteCam.h,
+            cast: k.cast,
+          },
+        });
+      } catch (e) { console.warn('搭景失败 第' + (i + 1) + '镜', e); }
+    }
+    built = store.updateShots(patches);
+  }
+  return {
+    n, built, removed: (plan.removed || []).length, beats: (plan.beats || []).length,
+    persons: (space.persons || []).map(x => x.name),
+    room: space.roomKind ? space.roomKind.name : '', space,
+  };
+}
+
+/* ---------------- 六、提示词 / 生图 ---------------- */
+export function imagePromptFor(shot, plan = {}) {
+  const L = [];
+  L.push(shot.desc || '画面主体');
+  if (shot.action) L.push('动作：' + shot.action);
+  if (shot.space) L.push('空间关系：' + shot.space);
+  L.push('镜头：' + (shot.angleNote || [shot.sizeCn, shot.angleCn, shot.moveCn].filter(Boolean).join(' / ')));
+  if (shot.dialogue) L.push('台词氛围：' + shot.dialogue);
+  if (plan.style) L.push('统一风格：' + plan.style);
+  if (plan.negative) L.push('负向：' + plan.negative);
+  return L.join('\n');
+}
+
+export async function callImageAPI(api, prompt, opt = {}) {
+  if (!api || !api.url) throw new Error('未配置生图接口（设置 → 生图接口）');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 180000);
+  try {
+    const size = opt.size || api.size || '1024x1024';
+    const [sw, sh] = String(size).split(/[x×]/).map(v => parseInt(v, 10) || 1024);
+    if (api.mode === 'url') {
+      const url = String(api.url)
+        .replace(/\{prompt\}/g, encodeURIComponent(prompt))
+        .replace(/\{size\}/g, encodeURIComponent(size))
+        .replace(/\{w\}/g, sw).replace(/\{h\}/g, sh);
+      let res;
+      try { res = await fetch(url, { signal: ctrl.signal }); }
+      catch (e) { throw new Error('取图失败（跨域被拦）：' + e.message); }
+      if (!res.ok) throw new Error(`取图 ${res.status}`);
+      return await blobToDataURL(await res.blob());
+    }
+    if (!api.model) throw new Error('未填生图模型名');
+    const headers = { 'Content-Type': 'application/json' };
+    if (api.key) headers['Authorization'] = 'Bearer ' + api.key;
+    const body = { model: api.model, prompt, n: 1, size };
+    /* 多数 OpenAI 兼容生图接口默认返回 url，而图床（COS/OSS）通常**不带 CORS 头**，
+       浏览器里再 fetch 那个 url 一定被拦 —— 这就是「宫格图一直出不来 / 提示取图失败」的根因。
+       所以默认就要 b64_json：图直接随响应回来，不跨域。 */
+    body.response_format = api.responseFormat || 'b64_json';
+    if (api.extra) { try { Object.assign(body, JSON.parse(api.extra)); } catch (e) { } }
+    const res = await fetch(api.url.replace(/\/+$/, '') + '/images/generations', {
+      method: 'POST', headers, signal: ctrl.signal, body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`生图接口 ${res.status}：${t.slice(0, 160)}`);
+    }
+    const d = await res.json();
+    const it = ((d && (d.data || d.images)) || [])[0] || d || {};
+    /* ⚠ 有些接口会同时给 b64_json:"" 和 url（b64 为空串 = 没给），必须先判非空 */
+    if (it.b64_json && String(it.b64_json).length > 100) return 'data:image/png;base64,' + it.b64_json;
+    if (it.url) {
+      /* 图床多半不带 CORS 头，fetch 会直接报 Failed to fetch。
+         这种情况退回「交给 <img> 用 URL 显示」：不跨域请求，只是不落成本地 dataURL。 */
+      try {
+        const r2 = await fetch(it.url);
+        if (!r2.ok) throw new Error(String(r2.status));
+        return await blobToDataURL(await r2.blob());
+      } catch (e) {
+        return it.url;
+      }
+    }
+    throw new Error('生图接口没返回图片（要 b64_json 或 url）');
+  } finally { clearTimeout(timer); }
+}
+
+export async function testImageAPI(api) {
+  const u = await callImageAPI(api, 'a single red apple on a white table, simple photo', { size: '512x512' });
+  if (!/^data:image\//.test(u)) throw new Error('返回的不是图片');
+  return '连通正常，已成功生成一张测试图';
+}
+
+export async function generateCellImages(store, shots, api, plan, onProgress = null, signal = null, promptFn = null, attach = null) {
+  let done = 0, failed = 0;
+  const queue = shots.map((s, i) => ({ s, i }));
+  const worker = async () => {
+    while (queue.length) {
+      if (signal && signal.aborted) return;
+      const { s, i } = queue.shift();
+      try {
+        const prompt = promptFn ? promptFn(s, i) : imagePromptFor(s, plan);
+        const url = await callImageAPI(api, prompt);
+        if (attach) await attach(s, i, url);
+        else await store.attachSketch(s.id, dataURLToBlob(url));
+        done++;
+      } catch (e) { failed++; console.warn('第 ' + (i + 1) + ' 格生图失败', e); }
+      if (onProgress) onProgress({ done, failed, total: shots.length, index: i });
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  return { done, failed };
+}
+
+function dataURLToBlob(u) {
+  const [head, b64] = String(u).split(',');
+  const mime = /:(.*?);/.exec(head)?.[1] || 'image/png';
+  const bin = atob(b64 || '');
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+function blobToDataURL(blob) {
+  return new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = no; fr.readAsDataURL(blob); });
+}
+
+export { parseJSON, castFromText, parseSpace, colorOf };

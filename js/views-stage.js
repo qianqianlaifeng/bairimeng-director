@@ -1,7 +1,7 @@
 /* ============================================================
  * 白日梦导演台 · 运镜词典 + 运镜预演
  * ============================================================ */
-import { CAMERA_MOVES, MOVE_CATS, ACTOR_ACTIONS, STAGE_SCENES, ANGLES, SHOT_SIZES } from './data.js';
+import { CAMERA_MOVES, MOVE_CATS, ACTOR_ACTIONS, STAGE_SCENES, ANGLES, SHOT_SIZES, moveOfShot } from './data.js';
 import { MovePlayer, solveCamera, solveActor, clamp, focusPointOf } from './cameraSim.js';
 import { moveByKey } from './breakdown.js';
 import { esc, el, modal, toast, copyText, opts, askText, confirmDlg } from './ui.js';
@@ -180,7 +180,7 @@ function assignMove(moveKey, extra = null) {
         <button class="assign-item" data-i="${i}">
           <span class="assign-idx">${i + 1}</span>
           <span class="assign-desc">${esc(s.desc || '（未描述）')}</span>
-          <span class="tag">${esc(moveByKey[s.cameraMove]?.name || '')}</span>
+          <span class="tag">${esc(moveOfShot(s).name)}</span>
         </button>`).join('')}</div>`,
   });
   m.body.querySelectorAll('.assign-item').forEach(b => b.onclick = () => {

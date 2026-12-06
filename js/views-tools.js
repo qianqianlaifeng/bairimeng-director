@@ -2,7 +2,7 @@
  * 白日梦导演台 · 工具视图
  * 提示词工坊 / 审核台 / 成就图鉴 / 设置
  * ============================================================ */
-import { PROMPT_TEMPLATES, STYLE_BANK, LEVELS, BADGES, THEMES, BACKGROUNDS, SHOT_SIZES, CAMERA_MOVES } from './data.js';
+import { PROMPT_TEMPLATES, STYLE_BANK, LEVELS, BADGES, THEMES, BACKGROUNDS, SHOT_SIZES, CAMERA_MOVES, moveOfShot } from './data.js';
 import { buildPrompt, aiEnhancePrompt, testAPI, moveByKey, aiReview } from './breakdown.js';
 import { esc, el, modal, confirmDlg, toast, copyText, pickFile, fmtDur } from './ui.js';
 
@@ -63,7 +63,7 @@ export function renderPrompts(container) {
         <div class="pw-item-head">
           <span class="pw-idx">${i + 1}</span>
           <span class="pw-desc">${esc((s.desc || '（未描述）').slice(0, 50))}</span>
-          <span class="tag">${esc(moveByKey[s.cameraMove]?.name || '')}</span>
+          <span class="tag">${esc(moveOfShot(s).name)}</span>
           <div class="spacer"></div>
           <button class="btn btn-ghost btn-sm" data-op="gen">🪄 生成</button>
           <button class="btn btn-ghost btn-sm" data-op="ai" ${store.settings.api ? '' : 'disabled title="未配置 AI 接口"'}>✨ AI 增强</button>
@@ -119,7 +119,7 @@ export function renderPrompts(container) {
   container.querySelector('#pwExport').onclick = () => {
     const txt = `# ${p.name} · 提示词清单\n画幅：${p.aspect} ｜ 镜头：${p.shots.length} ｜ 总时长：${store.totalDuration(p).toFixed(1)}s\n\n` +
       p.shots.map((s, i) =>
-        `【第${i + 1}镜】${SHOT_SIZES.find(x => x.key === s.shotSize)?.name} · ${moveByKey[s.cameraMove]?.name} · ${s.duration}s\n画面：${s.desc}\n${s.dialogue ? '台词：' + s.dialogue + '\n' : ''}提示词：${s.prompt || genOne(s)}\n`).join('\n');
+        `【第${i + 1}镜】${SHOT_SIZES.find(x => x.key === s.shotSize)?.name} · ${moveOfShot(s).name} · ${s.duration}s\n画面：${s.desc}\n${s.dialogue ? '台词：' + s.dialogue + '\n' : ''}提示词：${s.prompt || genOne(s)}\n`).join('\n');
     downloadText(`${p.name}-提示词清单.txt`, txt);
   };
 
@@ -644,14 +644,14 @@ function toCSV(p) {
   const rows = p.shots.map((s, i) => [
     i + 1, s.desc, s.dialogue, s.duration,
     SHOT_SIZES.find(x => x.key === s.shotSize)?.name || '',
-    s.angle, moveByKey[s.cameraMove]?.name || '',
+    s.angle, moveOfShot(s).name || '',
     s.transition, s.prompt, s.note,
   ].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','));
   return [head.join(','), ...rows].join('\r\n');
 }
 function toMarkdown(p) {
   const rows = p.shots.map((s, i) =>
-    `| ${i + 1} | ${(s.desc || '').replace(/\|/g, '\\|')} | ${(s.dialogue || '').replace(/\|/g, '\\|')} | ${s.duration}s | ${SHOT_SIZES.find(x => x.key === s.shotSize)?.name} | ${moveByKey[s.cameraMove]?.name} | ${TRANS_NAME(s.transition)} |`).join('\n');
+    `| ${i + 1} | ${(s.desc || '').replace(/\|/g, '\\|')} | ${(s.dialogue || '').replace(/\|/g, '\\|')} | ${s.duration}s | ${SHOT_SIZES.find(x => x.key === s.shotSize)?.name} | ${moveOfShot(s).name} | ${TRANS_NAME(s.transition)} |`).join('\n');
   return `# ${p.name} · 分镜表\n\n画幅：${p.aspect} ｜ 镜头数：${p.shots.length} ｜ 总时长：${fmtDur(store.totalDuration(p))}\n\n| 镜号 | 画面 | 台词 | 时长 | 景别 | 运镜 | 转场 |\n|---|---|---|---|---|---|---|\n${rows}\n`;
 }
 function toPromptList(p) {

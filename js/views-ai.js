@@ -5,14 +5,26 @@
 import { esc, toast, modal } from './ui.js';
 import { openGridModal, dataURLToBlob } from './mn-grid.js';
 import {
-  planByAI, planByLocal, applyPlan, analyzeAssets, fileToDataURL,
-  decideGrid, generateCellImages, imagePromptFor,
+  decideGrid, analyzeAssets, fileToDataURL,
 } from './ai-director.js';
+/* ★ v1.26.0：导演台换新引擎 —— 拆镜 + 真正的空间解析（房间/家具/站位/走位线一把出） */
+import {
+  planByAI, planByLocal, applyPlan, generateCellImages, imagePromptFor, colorOf,
+} from './director-plan.js';
 
 let store;
 export function initViewsAi(s) { store = s; }
 
-const STEPS = ['拆镜', '去噪', '配运镜景别', '自动搭景', '故事板'];
+const STEPS = ['拆镜', '去噪', '配运镜景别', '搭景摆位', '故事板'];
+
+/* 折线总长（米）——「走位线多长」是导演台有没有真排走位的直观指标 */
+function pathLen(pts) {
+  let L = 0;
+  for (let i = 1; i < (pts || []).length; i++) {
+    L += Math.hypot((+pts[i].x || 0) - (+pts[i - 1].x || 0), (+pts[i].y || 0) - (+pts[i - 1].y || 0));
+  }
+  return L;
+}
 
 function stepsHtml(cur = -1, done = false) {
   return `<div class="ai-steps">${STEPS.map((s, i) =>
@@ -81,6 +93,7 @@ export function renderAiDirector(container, payload = {}) {
     <div class="card ai-card" id="aiResultCard" hidden>
       <div class="ai-h">③ 导演台结果 <span class="dim">每一镜都带空间关系 / 角度 / 动作，故事板看得懂</span></div>
       <div id="aiSummary"></div>
+      <div id="aiSpace"></div>
       <div id="aiShotList" class="ai-shots"></div>
       <div class="ai-actions">
         <button class="btn btn-primary" id="aiGrid">🎛 宫格故事板</button>
@@ -186,14 +199,15 @@ export function renderAiDirector(container, payload = {}) {
       await new Promise(r => setTimeout(r, 30));
 
       const build = $('aiBuild').checked;
-      setStep(3, build ? '正在按每镜描述搭房间、摆人物、放机位…' : '跳过搭景（你没勾）');
+      setStep(3, build ? '正在解析房间 / 家具 / 人物站位，把每个人摆到真实坐标上…' : '跳过搭景（你没勾）');
       await new Promise(r => setTimeout(r, 30));
       lastResult = applyPlan(store, plan, { replace: $('aiReplace').checked, buildScenes: build });
 
       const grid = plan.grid || decideGrid(plan.shots, plan.beats);
       plan.grid = grid;
       setStep(4, `完成 · 宫格按 ${plan.beats.length} 个节拍自动选了 ${grid}`);
-      prog.innerHTML = stepsHtml(-1, true) + `<p class="ai-note ai-ok">✅ 拆出 ${lastResult.n} 镜 · 搭好 ${lastResult.built} 个场景 · 去掉 ${lastResult.removed} 条噪声 · ${usedAI ? 'AI 拆镜' : '本地规则'}</p>`;
+      const nWalk = (lastResult.space && lastResult.space.persons || []).filter(p => p.path && p.path.length >= 2).length;
+      prog.innerHTML = stepsHtml(-1, true) + `<p class="ai-note ai-ok">✅ 拆出 ${lastResult.n} 镜 · 房间「${esc(lastResult.room || '-')}」· ${esc((lastResult.persons || []).join('、') || '无具名人物')}· 走位 ${nWalk} 条 · 去掉 ${lastResult.removed} 条噪声 · ${usedAI ? 'AI 拆镜' : '本地规则'}</p>`;
 
       showResult();
       toast(`已生成 ${lastResult.n} 镜，宫格 ${grid}`, 'ok');
@@ -214,8 +228,35 @@ export function renderAiDirector(container, payload = {}) {
       <td>${esc(s.space || '')}</td><td>${esc(s.moveCn || s.cameraMove)}</td><td>${esc(s.angleNote || '')}</td></tr>`).join('');
     $('aiSummary').innerHTML = `<p class="dim">共 <b>${plan.shots.length}</b> 镜 · <b>${plan.beats.length}</b> 个节拍 · 宫格 <b>${esc(plan.grid || '-')}</b>${plan.style ? ' · 风格：' + esc(plan.style) : ''}</p>`;
     $('aiShotList').innerHTML = `<table class="ai-table"><thead><tr><th>镜</th><th>景别/角度</th><th>画面与动作</th><th>空间关系</th><th>运镜</th><th>机位说明</th></tr></thead><tbody>${rows}</tbody></table>`;
+    renderSpace();
     const genBtn = $('aiGenImg');
     genBtn.textContent = imgOk ? '🎨 AI 逐格生图' : '🎨 AI 逐格生图（先配接口）';
+  }
+
+  /* ★ 把解析出来的「真布景」摆给用户看：房间 / 家具 / 谁站哪 / 走位线多长
+     —— 这是回答「导演台到底搭没搭景、人物有没有站位」的那块面板 */
+  function renderSpace() {
+    const sp = lastResult && lastResult.space;
+    const box = $('aiSpace');
+    if (!sp) { box.innerHTML = ''; return; }
+    const rm = sp.room || {};
+    const furn = (sp.props || []).map(p => p.name).filter(Boolean);
+    const seatNames = furn.filter(n => /椅|墩|凳/.test(n));
+    const others = furn.filter(n => !/椅|墩|凳/.test(n));
+    const ppl = (sp.persons || []).map(p => {
+      const walk = (p.path && p.path.length >= 2)
+        ? `走位 ${Math.round(pathLen(p.path))} m（${p.path.length} 个点）` : '定点';
+      return `<li><i class="dot" style="background:${p.color || colorOf(p.name)}"></i>
+        <b>${esc(p.name)}</b> <span class="dim">(${(+p.x || 0).toFixed(1)}, ${(+p.y || 0).toFixed(1)}) · ${esc(p.pose || '站立')} · ${esc(p.on || '')} · ${walk}</span></li>`;
+    }).join('') || '<li class="dim">没识别到具名人物（原文里没有「@图N 角色名」也没有台词归属）</li>';
+    box.innerHTML = `<div class="ai-space">
+      <div class="ai-space-row"><b>房间</b><span>${esc((sp.roomKind || {}).name || '-')} ${rm.w ? esc(rm.w + '×' + rm.d + '×' + (rm.h || 3)) : ''} ${esc(sp.hint ? '· ' + sp.hint.slice(0, 40) : '')}</span></div>
+      <div class="ai-space-row"><b>桌面/家具</b><span>${esc(others.join('、') || '-')}</span></div>
+      <div class="ai-space-row"><b>座位</b><span>${esc(seatNames.join('、') || '-')}</span></div>
+      <div class="ai-space-row"><b>门</b><span>${esc((sp.doors && sp.doors.length) ? sp.doors.map(d => (d.name || d.side) + '侧门洞 ' + (d.w || 1) + 'm').join('、') : '无门')}</span></div>
+      <div class="ai-space-row"><b>机位</b><span>${esc((sp.camera && sp.camera.note) || ('离地 ' + ((sp.camera && sp.camera.h) || 1.5).toFixed(2) + ' m'))}</span></div>
+      <div class="ai-space-row"><b>人物站位</b><ul class="ai-cast">${ppl}</ul></div>
+    </div>`;
   }
 
   function openGrid() {

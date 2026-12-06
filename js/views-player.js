@@ -1,7 +1,7 @@
 /* ============================================================
  * 白日梦导演台 · 动态分镜（文生动画预演） + 剪辑台
  * ============================================================ */
-import { TRANSITIONS, SHOT_SIZES, CAMERA_MOVES } from './data.js';
+import { TRANSITIONS, SHOT_SIZES, CAMERA_MOVES, moveOfShot } from './data.js';
 import { WhiteModelRenderer, imageTransformFor, focusPointOf } from './cameraSim.js';
 import { moveByKey, buildPrompt } from './breakdown.js';
 import { esc, el, toast, confirmDlg, fmtDur, opts } from './ui.js';
@@ -90,7 +90,7 @@ export function renderAnimatic(container) {
         <span class="an-shot-idx">${i + 1}</span>
         <div class="an-shot-info">
           <div class="an-shot-desc">${esc((s.desc || '（未描述）').slice(0, 40))}</div>
-          <div class="an-shot-meta">${esc(moveByKey[s.cameraMove]?.name || '')} · ${esc(SHOT_SIZES.find(x => x.key === s.shotSize)?.name)} · ${s.duration}s</div>
+          <div class="an-shot-meta">${esc(moveOfShot(s).name)} · ${esc(SHOT_SIZES.find(x => x.key === s.shotSize)?.name)} · ${s.duration}s</div>
         </div>
       </div>`).join('');
     shotList.querySelectorAll('.an-shot-item').forEach(it => it.onclick = () => { seekTo(+it.dataset.i, 0); if (!playing) renderFrame(); });

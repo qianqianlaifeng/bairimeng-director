@@ -261,6 +261,9 @@ class Store {
   undoRemoveShots() {
     const p = this.active, u = this._shotUndo;
     if (!p || !u || u.projectId !== p.id) return 0;
+    /* 双保险：过期或快照为空都绝不动手，宁可不撤销，也不能把整板镜头洗成空 */
+    if (!Array.isArray(u.shots) || !u.shots.length) { this._shotUndo = null; return 0; }
+    if (Date.now() - u.at >= Store.UNDO_WINDOW) { this._shotUndo = null; return 0; }
     p.shots = u.shots.map(s => newShot(s));
     p.updatedAt = Date.now();
     this._shotUndo = null;

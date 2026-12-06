@@ -1,5 +1,5 @@
 /* 白日梦导演台 · Service Worker（离线可用） */
-const CACHE = 'bdm-v88-uifix';
+const CACHE = 'bdm-v89-gridsheet-spacefix';
 const ASSETS = [
   './',
   './index.html',
@@ -12,6 +12,8 @@ const ASSETS = [
   './js/views-ai.js',
   './js/views-ai3d.js',
   './js/ai-director.js',
+  './js/director-plan.js',
+  './js/space-parse.js',
   './js/mn-props-extra.js',
   './js/data.js',
   './js/tutorial-data.js',
